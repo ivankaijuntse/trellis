@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Trellis • Pocket garden</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#faf8ef;color:#143f32;font:16px system-ui,sans-serif}
+main{max-width:1060px;margin:auto;padding:0 6vw}
+header,footer,section,button{display:flex;align-items:center;justify-content:space-between}
+header{padding:26px 0;border-bottom:1px solid #143f3230;font-size:23px;letter-spacing:-1px}
+small,footer{font:12px monospace;letter-spacing:1.4px;text-transform:uppercase}
+small{border:1px solid #aac5ab;border-radius:25px;padding:7px 12px}
+section{min-height:68svh;gap:5%;padding:50px 0}
+h1{font:normal clamp(58px,7.3vw,92px)/.98 Georgia,serif;letter-spacing:-.06em;margin:0}
+em{color:#437c48}
+p{line-height:1.6;margin:24px 0;color:#466054}
+button{background:#143f32;color:white;font:600 16px system-ui;border:0;padding:16px 24px;gap:20px;border-radius:32px;cursor:pointer}
+button:hover{background:#25614d}
+button:focus-visible{outline:3px solid #da612c;outline-offset:4px}
+svg{width:48%;display:block}
+footer{border-top:1px solid #143f3230;padding:22px 0}
+@media(max-width:700px){
+section{flex-direction:column-reverse;text-align:center;gap:28px;padding:28px 0}
+svg{width:min(78%,310px)}button{margin:auto}p{margin:16px 0}header{padding:16px 0}
+}
+</style>
+<main>
+<header><strong>✳ Trellis</strong><small>Preview</small></header>
+<section>
+<div>
+<h1>Grow a little<br><em>garden.</em></h1>
+<p>Give your vine a drink and watch it bloom.</p>
+<button id="water">Water the vine <span aria-hidden="true">↗</span></button>
+</div>
+<svg viewBox="0 0 420 450" role="img" aria-label="A flowering vine climbing a wooden trellis in the sunshine">
+<defs>
+<clipPath id="arch"><path d="M0 450V210a210 210 0 0 1 420 0v240Z"/></clipPath>
+<pattern id="wood" width="84" height="84" patternUnits="userSpaceOnUse">
+<path d="M0 0L84 84M0 84L84 0" stroke="#ba8558" stroke-width="7"/>
+</pattern>
+<g id="leaf"><path d="M0 0Q-13-53-68-40Q-56 13 0 0" fill="#34784b"/><path d="M0 0L-47-30" stroke="#88af63" stroke-width="2"/></g>
+<g id="flower" fill="#ff865c">
+<circle cy="-16" r="14"/><circle cx="16" cy="-5" r="14"/><circle cx="10" cy="14" r="14"/><circle cx="-10" cy="14" r="14"/><circle cx="-16" cy="-5" r="14"/><circle r="9" fill="#ffe172"/>
+</g>
+</defs>
+<g clip-path="url(#arch)">
+<path fill="#cbe7df" d="M0 0h420v450H0z"/>
+<circle cx="299" cy="111" r="50" fill="#ffda70"/>
+<path d="M0 340Q120 253 420 362V450H0" fill="#aecb77"/>
+<path d="M0 401Q210 375 420 294V450H0" fill="#83ad65"/>
+<rect x="84" y="145" width="252" height="245" fill="url(#wood)"/>
+<path d="M84 398V145H336V398" fill="none" stroke="#996440" stroke-width="12"/>
+<path d="M206 441C110 354 333 345 219 253S102 168 197 85" fill="none" stroke="#1b593e" stroke-width="10" stroke-linecap="round"/>
+<use href="#leaf" transform="translate(185 397) rotate(-8)"/>
+<use href="#leaf" transform="translate(217 353) scale(-1.2 1.2)"/>
+<use href="#leaf" transform="translate(251 307) rotate(-20)"/>
+<use href="#leaf" transform="translate(243 282) scale(-1.3 1.3)"/>
+<use href="#leaf" transform="translate(202 239) rotate(-35)"/>
+<use href="#leaf" transform="translate(145 183) rotate(6)"/>
+<use href="#leaf" transform="translate(143 150) scale(-1 1)"/>
+<use href="#leaf" transform="translate(172 110) rotate(17)"/>
+<use href="#flower" x="143" y="177"/>
+<g id="blooms"></g>
+<path d="M0 437Q200 392 420 433V450H0" fill="#21583c"/>
+</g>
+</svg>
+</section>
+<footer><span>Pocket garden</span><span id="count" aria-live="polite">1 / 6 blooms</span></footer>
+</main>
+<script>
+const spots = [[256,302],[150,354],[217,206],[311,232],[196,82]];
+const blooms = document.querySelector('#blooms');
+const button = document.querySelector('#water');
+button.onclick = () => {
+  const n = blooms.childElementCount;
+  if (n === spots.length) {
+    blooms.replaceChildren();
+  } else {
+    const flower = document.createElementNS('http://www.w3.org/2000/svg','use');
+    flower.setAttribute('href','#flower');
+    flower.setAttribute('x',spots[n][0]);
+    flower.setAttribute('y',spots[n][1]);
+    blooms.append(flower);
+  }
+  const total = blooms.childElementCount + 1;
+  document.querySelector('#count').textContent = total + ' / 6 blooms';
+  button.firstChild.textContent = total === 6 ? 'Start again ' : 'Water the vine ';
+};
+</script>
+</html>
