@@ -210,9 +210,11 @@ async function main() {
     const data = fs.readFileSync(path.join(__dirname, '..', 'amplify/data/resource.ts'), 'utf8');
     assert.ok(!data.includes('a.subscription'), 'onOp subscription must stay removed');
     assert.ok(!data.includes('SnapshotMeta:'), 'snapshot surface deferred whole');
-    assert.ok(data.includes('OpDedupe'), 'dedupe anchor model present');
     assert.ok(!fs.existsSync(path.join(__dirname, '..', 'amplify/storage/resource.ts')));
     const backend = fs.readFileSync(path.join(__dirname, '..', 'amplify/backend.ts'), 'utf8');
+    assert.ok(backend.includes("internalTable('OpDedupe', 'opId')"), 'dedupe anchor table present');
+    assert.doesNotMatch(data, /\b(?:Op|OpDedupe|SpaceMember|SpaceCounter)\s*:\s*a\s*\.model\s*\(/,
+      'internal tables must not expose GraphQL models');
     assert.ok(backend.includes("tables['Op'].grantReadData(backend.opsSince"),
       'opsSince read-only grant');
   });
