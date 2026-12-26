@@ -4,3 +4,4 @@ amplify_outputs.json
 .amplify/
 .aws/
 cdk.out/
+amplify_outputs.ts

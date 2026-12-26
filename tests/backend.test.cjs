@@ -390,6 +390,35 @@ async function main() {
   });
 
 
+
+  check('salvage pins + local synth, PR #6 architecture kept (board #681)', () => {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const read = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
+    const pkg = JSON.parse(read('package.json'));
+    // Exact pins only: unpinned installs pull TypeScript 7, which
+    // breaks @aws-amplify/data-schema conditional types (board #669).
+    for (const section of ['dependencies', 'devDependencies']) {
+      for (const [name, version] of Object.entries(pkg[section] || {})) {
+        assert.match(version, /^\d+\.\d+\.\d+$/, name + ' must be pinned exactly');
+      }
+    }
+    assert.match(pkg.dependencies.typescript, /^5\./);
+    assert.strictEqual(pkg.scripts.typecheck, 'tsc --noEmit -p amplify/tsconfig.json');
+    assert.strictEqual(pkg.scripts.synth, 'tsx amplify/synth.ts');
+    assert.ok(fs.existsSync(path.join(__dirname, '..', 'amplify/synth.ts')));
+    // PR #6 architecture wins: raw internal tables and Space owner
+    // identityClaim('sub'); PR #8 deny-all models stay out.
+    const data = read('amplify/data/resource.ts');
+    assert.ok(!data.includes('allow.resource('), 'no GraphQL resource grant');
+    assert.ok(!data.includes('allow.guest(') && !data.includes('allow.publicApiKey('));
+    assert.ok(!data.includes('.to([])'), 'no deny-all model rules');
+    assert.strictEqual((data.match(/allow\.owner\(\)\.identityClaim\('sub'\)/g) || []).length, 1);
+    const backend = read('amplify/backend.ts');
+    assert.ok(backend.includes('export const backend = defineBackend'), 'synth imports backend');
+    assert.ok(backend.includes('internalTable('), 'raw internal tables kept');
+  });
+
   console.log('\nbackend: ' + checks + ' checks passed');
 }
 

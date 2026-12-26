@@ -1,17 +1,27 @@
 {
   "name": "trellis",
   "private": true,
+  "scripts": {
+    "typecheck": "tsc --noEmit -p amplify/tsconfig.json",
+    "test:backend": "node tests/backend.test.cjs",
+    "test": "node tests/run-all.cjs",
+    "synth": "tsx amplify/synth.ts"
+  },
   "dependencies": {
-    "@aws-amplify/backend": "^1.25.1",
-    "@aws-amplify/backend-cli": "^1.10.1",
-    "@aws-sdk/client-cognito-identity-provider": "^3.1197.0",
-    "@aws-sdk/client-dynamodb": "^3.1197.0",
-    "@aws-sdk/lib-dynamodb": "^3.1197.0",
-    "@types/node": "^22.20.8",
-    "aws-amplify": "^6.22.3",
-    "aws-cdk-lib": "^2.279.0",
-    "constructs": "^10.8.1",
-    "esbuild": "^0.28.2",
-    "typescript": "^5.9.3"
+    "@aws-amplify/backend": "1.25.1",
+    "@aws-amplify/backend-cli": "1.10.1",
+    "@aws-sdk/client-cognito-identity-provider": "3.1197.0",
+    "@aws-sdk/client-dynamodb": "3.1197.0",
+    "@aws-sdk/lib-dynamodb": "3.1197.0",
+    "@types/node": "22.20.8",
+    "aws-amplify": "6.22.3",
+    "aws-cdk-lib": "2.279.0",
+    "constructs": "10.8.1",
+    "esbuild": "0.28.2",
+    "tsx": "4.19.4",
+    "typescript": "5.9.3"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }
