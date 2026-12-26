@@ -247,8 +247,10 @@ auth-ui → backend → app.
   `USER_SRP_AUTH` (the flow the Gen 2 default app client enables;
   `USER_PASSWORD_AUTH` is not enabled on it), sessions persist in
   localStorage (`trellis.auth.v1`) and refresh via
-  `REFRESH_TOKEN_AUTH`. The AppSync Authorization header is the
-  Cognito ID token.
+  `REFRESH_TOKEN_AUTH`. A refresh that completes after sign-out
+  (or a fresh sign-in) is discarded by session-identity check —
+  it never restores a signed-out session. The AppSync
+  Authorization header is the Cognito ID token.
 - Transport for sync.js: AppSync GraphQL `appendOps`/`opsSince`.
   Ops travel as AWSJSON strings, stripped to the contract envelope
   (no `seq`, no outbox `queuedAt`, `actorId: null` for the server
@@ -352,3 +354,17 @@ this command is the check of record and PRs quote its output.
   device without a reload; a discovery failure does not block
   local-space sync. Regression pins in
   `tests/backend-client.test.cjs`.
+- 2026-12-26 (board #686, Codex P2s on PR #7): branch updated
+  onto main `18afe38` (PR #6 merge; package.json/lockfile now on
+  main) via merge commit, no force-push. Token `refresh()` in
+  `public/js/backend.js` captures the session identity
+  (email + refresh token) and discards a late completion after
+  sign-out/fresh sign-in instead of resurrecting the session.
+  `syncOne` in `public/js/app.js` now reports an `ensureSpace`
+  rejection (sync error + outbox pending count) before
+  rethrowing, since the sync client's status callback never
+  runs on that path. Draft protection covers the space-name
+  input: `renderSpace` never overwrites it while focused and a
+  sync pull does not re-render over it. Regression checks in
+  `tests/backend-client.test.cjs` (delayed refresh + sign-out;
+  ensureSpace/rename pins).
