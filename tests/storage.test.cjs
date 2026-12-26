@@ -114,12 +114,14 @@ async function main() {
     assert.ok(second.results.every((r) => !r.applied && r.reason === 'duplicate'));
     assert.equal(second.cursor, 13);
 
-    // Own echoed op: already applied via localEdit, deduped on pull.
+    // Own echoed op: confirmed against the base at its seq position,
+    // not skipped as a duplicate (that diverged under concurrent
+    // edits; see the rebase checks below).
     const own = opFactory('space-1');
     const ownOp = own('note.create', { noteId: 'own1', title: 'Mine' });
     await store.localEdit(ownOp);
     const echo = await store.applyRemote('space-1', [{ ...ownOp, seq: 14 }]);
-    assert.equal(echo.results[0].reason, 'duplicate');
+    assert.equal(echo.results[0].applied, true);
     assert.equal(echo.cursor, 14);
     assert.equal((await store.getSpace('space-1')).notes.own1.title, 'Mine');
   });
@@ -166,6 +168,148 @@ async function main() {
     assert.equal(await store.getCursor('space-big'), 0);
     // Other spaces untouched.
     assert.ok(await store.getSpace('space-1'));
+  });
+
+  await check('optimistic edit + echo converges with concurrent remote edit', async () => {
+    // Blocker probe: A sets A-local (seq 10), B sets B-remote (seq 9).
+    // Seq order ends at A-local on every device, including A.
+    const space = Model.createSpace({ id: 'space-conv', name: 'Conv' });
+    space.notes.n1 = Model.createNote({ id: 'n1', title: 'orig' });
+    await store.putSpace(space);
+    await store.setCursor('space-conv', 8);
+    const mine = opFactory('space-conv')('note.setTitle', { noteId: 'n1', title: 'A-local' });
+    await store.localEdit(mine);
+    await store.ackOps([mine.opId]); // pushed+acked before the pull
+    const remote = { ...opFactory('space-conv', 'device-b')(
+      'note.setTitle', { noteId: 'n1', title: 'B-remote' }), seq: 9 };
+    // Pulling seq 9 alone rebases the pending local op on top.
+    const pulled = await store.applyRemote('space-conv', [remote]);
+    assert.equal(pulled.cursor, 9);
+    assert.equal(pulled.space.notes.n1.title, 'A-local');
+    // The echo confirms at seq 10; final state matches seq order.
+    const echo = await store.applyRemote('space-conv', [{ ...mine, seq: 10 }]);
+    assert.equal(echo.results[0].applied, true);
+    assert.equal(echo.cursor, 10);
+    assert.equal(echo.space.notes.n1.title, 'A-local');
+    assert.equal((await store.getSpace('space-conv')).notes.n1.title, 'A-local');
+  });
+
+  await check('pending create rebases over a remote edit to the same note', async () => {
+    await store.putSpace(Model.createSpace({ id: 'space-conv2', name: 'Conv2' }));
+    const mine = opFactory('space-conv2')('note.create', { noteId: 'x', title: 'mine' });
+    await store.localEdit(mine);
+    // B's edit lands at seq 1, before the create exists in seq order:
+    // rejected missing-note there, exactly as on other devices.
+    const remote = { ...opFactory('space-conv2', 'device-b')(
+      'note.setTitle', { noteId: 'x', title: 'theirs' }), seq: 1 };
+    const pulled = await store.applyRemote('space-conv2', [remote, { ...mine, seq: 2 }]);
+    assert.deepEqual(pulled.results.map((r) => [r.applied, r.reason]),
+      [[false, 'missing-note'], [true, undefined]]);
+    assert.equal(pulled.space.notes.x.title, 'mine');
+    assert.equal(pulled.cursor, 2);
+  });
+
+  await check('locally rejected ops are not queued or marked', async () => {
+    const before = (await store.listOutbox('space-conv')).length;
+    const bad = opFactory('space-conv')('note.setTitle', { noteId: 'ghost', title: 'x' });
+    const result = await store.localEdit(bad);
+    assert.deepEqual([result.applied, result.reason], [false, 'missing-note']);
+    assert.equal((await store.listOutbox('space-conv')).length, before);
+    assert.equal(await store.hasApplied(bad.opId), false);
+  });
+
+  await check('applyRemote never advances/mark for wrong-space, invalid, gap, seq-less', async () => {
+    await store.putSpace(Model.createSpace({ id: 'space-a', name: 'A' }));
+    await store.putSpace(Model.createSpace({ id: 'space-b', name: 'B' }));
+    const forB = { ...opFactory('space-b', 'device-b')(
+      'note.create', { noteId: 'b1', title: 'B note' }), seq: 1 };
+    const wrong = await store.applyRemote('space-a', [forB]);
+    assert.deepEqual([wrong.results[0].applied, wrong.results[0].reason], [false, 'wrong-space']);
+    assert.equal(wrong.cursor, 0);
+    assert.equal(await store.hasApplied(forB.opId), false);
+    // Not lost: the same op applies when pulled into its own space.
+    const right = await store.applyRemote('space-b', [forB]);
+    assert.equal(right.results[0].applied, true);
+    assert.equal(right.space.notes.b1.title, 'B note');
+
+    // A newer-version op at the next seq blocks the cursor; the op
+    // after it is deferred, neither is marked.
+    const a = opFactory('space-a', 'device-b');
+    const future = { ...a('note.create', { noteId: 'f1' }), v: 2, seq: 1 };
+    const after = { ...a('note.create', { noteId: 'a2' }), seq: 2 };
+    const blocked = await store.applyRemote('space-a', [future, after]);
+    assert.deepEqual(blocked.results.map((r) => r.reason), ['invalid', 'deferred']);
+    assert.equal(blocked.cursor, 0);
+    assert.equal(await store.hasApplied(future.opId), false);
+    assert.equal(await store.hasApplied(after.opId), false);
+    // Once seq 1 can be applied, the deferred op follows.
+    const first = { ...a('note.create', { noteId: 'a1' }), seq: 1 };
+    const resumed = await store.applyRemote('space-a', [first, after]);
+    assert.ok(resumed.results.every((r) => r.applied));
+    assert.equal(resumed.cursor, 2);
+
+    // A seq jump is an explicit gap; nothing past it is applied.
+    const jump = { ...a('note.create', { noteId: 'a4' }), seq: 4 };
+    const gapped = await store.applyRemote('space-a', [jump]);
+    assert.deepEqual(gapped.gap, { expectedSeq: 3, receivedSeq: 4 });
+    assert.equal(gapped.results[0].reason, 'gap');
+    assert.equal(gapped.cursor, 2);
+    assert.equal(await store.hasApplied(jump.opId), false);
+    const third = { ...a('note.create', { noteId: 'a3' }), seq: 3 };
+    const filled = await store.applyRemote('space-a', [jump, third]);
+    assert.ok(filled.results.every((r) => r.applied));
+    assert.equal(filled.cursor, 4);
+    assert.equal(filled.gap, null);
+
+    // Seq-less ops are invalid; a duplicate opId inside one batch is
+    // applied once, its second log entry a duplicate no-op.
+    const seqLess = a('note.create', { noteId: 'no-seq' });
+    const noSeq = await store.applyRemote('space-a', [seqLess]);
+    assert.equal(noSeq.results[0].reason, 'invalid');
+    assert.equal(noSeq.cursor, 4);
+    assert.equal(await store.hasApplied(seqLess.opId), false);
+    const dup = a('note.setTitle', { noteId: 'a1', title: 'once' });
+    const dupBatch = await store.applyRemote('space-a',
+      [{ ...dup, seq: 5 }, { ...dup, seq: 6 }]);
+    assert.deepEqual(dupBatch.results.map((r) => [r.applied, r.reason]),
+      [[true, undefined], [false, 'duplicate']]);
+    assert.equal(dupBatch.cursor, 6);
+  });
+
+  await check('deviceId concurrent mints agree; prototype op/note ids work', async () => {
+    const fresh = await Storage.openStore({
+      indexedDB: createFakeIndexedDB(), localStorage: createFakeLocalStorage(),
+    });
+    const ids = await Promise.all([fresh.deviceId(), fresh.deviceId(), fresh.deviceId()]);
+    assert.equal(new Set(ids).size, 1);
+
+    await store.putSpace(Model.createSpace({ id: 'space-proto', name: 'P' }));
+    const op = { ...opFactory('space-proto')(
+      'note.create', { noteId: '__proto__', title: 'proto' }), opId: 'toString' };
+    const result = await store.localEdit(op);
+    assert.equal(result.applied, true);
+    assert.equal(await store.hasApplied('toString'), true);
+    const loaded = await store.getSpace('space-proto');
+    assert.equal(Object.prototype.hasOwnProperty.call(loaded.notes, '__proto__'), true);
+    assert.equal(loaded.notes['__proto__'].title, 'proto');
+    const echo = await store.applyRemote('space-proto', [{ ...op, seq: 1 }]);
+    assert.equal(echo.results[0].applied, true);
+    assert.equal(echo.space.notes['__proto__'].title, 'proto');
+  });
+
+  await check('fake IndexedDB abort rolls writes back', async () => {
+    const db = await new Promise((resolve, reject) => {
+      const request = indexedDB.open('trellis', 1);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    const tx = db.transaction(['meta'], 'readwrite');
+    tx.objectStore('meta').put({ key: 'rollback-test', value: 1 });
+    // Put lands in microtasks; this macrotask was queued before the
+    // transaction's commit macrotask, so abort still beats commit.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    tx.abort();
+    assert.equal(await store.getMeta('rollback-test'), null);
   });
 
   await check('openStore without IndexedDB rejects clearly', async () => {

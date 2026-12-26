@@ -208,13 +208,16 @@
     if (problems.length) return { applied: false, reason: 'invalid', problems: problems };
     if (op.spaceId !== space.id) return { applied: false, reason: 'wrong-space' };
     var p = op.payload;
-    var note = p.noteId ? space.notes[p.noteId] : null;
+    var note = p.noteId && Model.hasOwn(space.notes, p.noteId)
+      ? space.notes[p.noteId] : null;
 
     switch (op.type) {
       case 'note.create': {
-        if (space.tombstones[p.noteId]) return { applied: false, reason: 'tombstoned' };
+        if (Model.hasOwn(space.tombstones, p.noteId)) {
+          return { applied: false, reason: 'tombstoned' };
+        }
         if (note) return { applied: false, reason: 'duplicate' };
-        space.notes[p.noteId] = Model.createNote({
+        Model.setOwn(space.notes, p.noteId, Model.createNote({
           id: p.noteId,
           title: p.title,
           body: p.body,
@@ -225,7 +228,7 @@
           collapsed: p.collapsed,
           createdAt: p.createdAt,
           updatedAt: p.createdAt,
-        });
+        }));
         break;
       }
       case 'note.setTitle':
@@ -234,7 +237,9 @@
       case 'note.setColor':
       case 'note.setPinned':
       case 'note.setCollapsed': {
-        if (space.tombstones[p.noteId]) return { applied: false, reason: 'tombstoned' };
+        if (Model.hasOwn(space.tombstones, p.noteId)) {
+          return { applied: false, reason: 'tombstoned' };
+        }
         if (!note) return { applied: false, reason: 'missing-note' };
         if (op.type === 'note.setTitle') note.title = String(p.title == null ? '' : p.title);
         if (op.type === 'note.setBody') note.body = String(p.body == null ? '' : p.body);
@@ -262,7 +267,7 @@
         space.name = String(p.name == null ? space.name : p.name);
         break;
       case 'space.setRoot':
-        if (p.rootId !== null && !space.notes[p.rootId]) {
+        if (p.rootId !== null && !Model.hasOwn(space.notes, p.rootId)) {
           return { applied: false, reason: 'missing-note' };
         }
         space.rootId = p.rootId;

@@ -169,4 +169,17 @@ check('two devices applying the same seq order converge', () => {
   assert.equal(Model.listLinks(spaceA).length, 1);
 });
 
+check('prototype-colliding note ids apply, edit and tombstone normally', () => {
+  const { space, op } = setup();
+  for (const noteId of ['toString', '__proto__']) {
+    assert.equal(Oplog.applyOp(space, op('note.create', { noteId, title: noteId })).applied, true);
+    assert.equal(Oplog.applyOp(space, op('note.setTitle', { noteId, title: 'edited' })).applied, true);
+    assert.equal(space.notes[noteId].title, 'edited');
+  }
+  assert.equal(Oplog.applyOp(space, op('note.delete', { noteId: '__proto__' })).applied, true);
+  assert.equal(
+    Oplog.applyOp(space, op('note.create', { noteId: '__proto__' })).reason, 'tombstoned');
+  assert.deepEqual(Model.validateSpace(space), []);
+});
+
 console.log(`oplog.test.cjs: ${checks} checks passed`);

@@ -38,6 +38,21 @@
     return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
   }
 
+  // Ids come from the wire/imports too, so they can collide with
+  // Object.prototype members ('toString', '__proto__', ...). Map
+  // lookups must be own-property checks, and writes must define the
+  // key ('__proto__' assignment would set the prototype instead).
+  function hasOwn(map, key) {
+    return !!map && Object.prototype.hasOwnProperty.call(map, key);
+  }
+
+  function setOwn(map, key, value) {
+    Object.defineProperty(map, key, {
+      value: value, writable: true, enumerable: true, configurable: true,
+    });
+    return value;
+  }
+
   function newId(prefix) {
     var uuid = null;
     if (typeof crypto !== 'undefined' && crypto.randomUUID) {
@@ -158,7 +173,7 @@
   // overflow the stack). True if `targetId` is reachable from `startId`
   // following parent -> child edges, including startId itself.
   function reaches(space, startId, targetId) {
-    var seen = {};
+    var seen = Object.create(null);
     var stack = [startId];
     while (stack.length) {
       var id = stack.pop();
@@ -186,14 +201,14 @@
   function addLink(space, kind, fromId, toId, tieNote) {
     if (LINK_KINDS.indexOf(kind) < 0) return { ok: false, reason: 'bad-kind' };
     if (fromId === toId) return { ok: false, reason: 'self' };
-    if (space.tombstones[fromId] || space.tombstones[toId]) {
+    if (hasOwn(space.tombstones, fromId) || hasOwn(space.tombstones, toId)) {
       return { ok: false, reason: 'tombstoned' };
     }
-    if (!space.notes[fromId] || !space.notes[toId]) {
+    if (!hasOwn(space.notes, fromId) || !hasOwn(space.notes, toId)) {
       return { ok: false, reason: 'missing-note' };
     }
     var link = makeLink(kind, fromId, toId, tieNote);
-    var existing = space.links[link.id];
+    var existing = hasOwn(space.links, link.id) ? space.links[link.id] : null;
     if (existing) {
       if (typeof tieNote === 'string') existing.tieNote = tieNote;
       return { ok: true, link: existing, existed: true };
@@ -201,13 +216,13 @@
     if (kind === 'branch' && wouldCycle(space, fromId, toId)) {
       return { ok: false, reason: 'cycle' };
     }
-    space.links[link.id] = link;
+    setOwn(space.links, link.id, link);
     return { ok: true, link: link, existed: false };
   }
 
   function removeLink(space, kind, fromId, toId) {
     var id = linkId(kind, fromId, toId);
-    if (!space.links[id]) return false;
+    if (!hasOwn(space.links, id)) return false;
     delete space.links[id];
     return true;
   }
@@ -219,12 +234,12 @@
   // deleted; deleting twice is a no-op (idempotent).
   function deleteNote(space, noteId, meta) {
     meta = meta || {};
-    if (!space.notes[noteId]) {
-      if (!space.tombstones[noteId]) {
-        space.tombstones[noteId] = {
+    if (!hasOwn(space.notes, noteId)) {
+      if (!hasOwn(space.tombstones, noteId)) {
+        setOwn(space.tombstones, noteId, {
           deletedAt: finiteOr(meta.deletedAt, Date.now()),
           opId: typeof meta.opId === 'string' ? meta.opId : null,
-        };
+        });
       }
       return false;
     }
@@ -235,15 +250,18 @@
       if (link.fromId === noteId || link.toId === noteId) delete space.links[id];
     });
     delete space.notes[noteId];
-    space.tombstones[noteId] = {
+    setOwn(space.tombstones, noteId, {
       deletedAt: finiteOr(meta.deletedAt, Date.now()),
       opId: typeof meta.opId === 'string' ? meta.opId : null,
-    };
+    });
     if (space.rootId === noteId) space.rootId = null;
     parents.forEach(function (parentId) {
       children.forEach(function (childId) {
-        if (parentId !== childId && space.notes[parentId] && space.notes[childId]) {
-          addLink(space, 'branch', parentId, childId, '');
+        if (parentId !== childId && hasOwn(space.notes, parentId) &&
+            hasOwn(space.notes, childId)) {
+          // No tieNote: a pre-existing parent->child link keeps its
+          // own tieNote instead of being clobbered with ''.
+          addLink(space, 'branch', parentId, childId);
         }
       });
     });
@@ -260,16 +278,16 @@
     var rawTombstones = isPlainObject(raw.tombstones) ? raw.tombstones : {};
     Object.keys(rawTombstones).forEach(function (id) {
       var t = isPlainObject(rawTombstones[id]) ? rawTombstones[id] : {};
-      space.tombstones[id] = {
+      setOwn(space.tombstones, id, {
         deletedAt: finiteOr(t.deletedAt, 0),
         opId: typeof t.opId === 'string' ? t.opId : null,
-      };
+      });
     });
     var rawNotes = isPlainObject(raw.notes) ? raw.notes : {};
     Object.keys(rawNotes).forEach(function (id) {
-      if (space.tombstones[id] || !isPlainObject(rawNotes[id])) return;
+      if (hasOwn(space.tombstones, id) || !isPlainObject(rawNotes[id])) return;
       var note = createNote(Object.assign({}, rawNotes[id], { id: id }));
-      space.notes[id] = note;
+      setOwn(space.notes, id, note);
     });
     var rawLinks = isPlainObject(raw.links) ? raw.links : {};
     // Sorted for determinism: when two stored links conflict (e.g. a
@@ -279,7 +297,7 @@
       if (!isPlainObject(l)) return;
       addLink(space, l.kind, l.fromId, l.toId, l.tieNote);
     });
-    if (space.rootId && !space.notes[space.rootId]) space.rootId = null;
+    if (space.rootId && !hasOwn(space.notes, space.rootId)) space.rootId = null;
     return space;
   }
 
@@ -297,7 +315,7 @@
     Object.keys(space.notes).forEach(function (id) {
       var note = space.notes[id];
       if (!isPlainObject(note) || note.id !== id) problems.push('note ' + id + ' malformed');
-      if (space.tombstones[id]) problems.push('note ' + id + ' is also tombstoned');
+      if (hasOwn(space.tombstones, id)) problems.push('note ' + id + ' is also tombstoned');
     });
     Object.keys(space.links).forEach(function (id) {
       var link = space.links[id];
@@ -308,11 +326,11 @@
       if (id !== linkId(link.kind, link.fromId, link.toId)) {
         problems.push('link ' + id + ' is not canonical');
       }
-      if (!space.notes[link.fromId] || !space.notes[link.toId]) {
+      if (!hasOwn(space.notes, link.fromId) || !hasOwn(space.notes, link.toId)) {
         problems.push('link ' + id + ' dangles');
       }
     });
-    if (space.rootId && !space.notes[space.rootId]) {
+    if (space.rootId && !hasOwn(space.notes, space.rootId)) {
       problems.push('rootId dangles');
     }
     return problems;
@@ -324,6 +342,8 @@
     NOTE_COLORS: NOTE_COLORS.slice(),
     THEMES: THEMES.slice(),
     clone: clone,
+    hasOwn: hasOwn,
+    setOwn: setOwn,
     newId: newId,
     createNote: createNote,
     createSpace: createSpace,

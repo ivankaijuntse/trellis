@@ -57,12 +57,16 @@ Rules:
 
 - IDs are prefixed UUIDs (`space-…`, `note-…`, `op-…`, `device-…`)
   minted by `TrellisModel.newId(prefix)`. Never reuse a note id;
-  tombstones are forever within a space.
+  tombstones are forever within a space. Wire/imported ids may
+  collide with `Object.prototype` members (`toString`, `__proto__`);
+  they are ordinary ids — map access goes through
+  `TrellisModel.hasOwn`/`setOwn`, never bare indexing truthiness.
 - Parents/children are derived from links (`parentsOf` /
   `childrenOf`), never stored on the note.
 - Deleting a note tombstones it, drops incident links, and re-parents
   each branch child onto every branch parent of the deleted note
-  (skipping self/cycle/duplicate edges). Opposition links just go.
+  (skipping self/cycle/duplicate edges; a pre-existing
+  parent→child link keeps its `tieNote`). Opposition links just go.
 - `normalizeSpace(raw)` repairs anything loaded from disk or wire:
   coerces fields, drops duplicate/self/dangling/tombstoned links and
   tombstoned notes, clears a dangling `rootId`, never throws.
@@ -111,7 +115,9 @@ Conflict rules (deterministic, in `TrellisOplog.applyOp`):
 - Re-applying any op is a no-op or a same-value write, so replaying
   a log converges. Unknown op types/versions are rejected, never
   silently applied — a newer client's op cannot corrupt an older
-  client's space. Adding an op type bumps this contract first.
+  client's space, and `applyRemote` stops the cursor before such an
+  op (below) so an upgraded client re-pulls it. Adding an op type
+  bumps this contract first.
 - Hybrid logical clock: `createClock(deviceId)` with `tick()` /
   `receive(remoteHlc)`; ordering is wall → counter → deviceId.
   `formatHlc`/`parseHlc` give a sortable string form.
@@ -128,16 +134,18 @@ refused) so space data can never hit the localStorage ceiling — a
 
 | Store | Key | Record |
 | --- | --- | --- |
-| `spaces` | `id` | `{ id, space, bytes, updatedAt }` |
+| `spaces` | `id` | `{ id, space, baseSpace?, bytes, updatedAt }` |
 | `outbox` | `opId` | op envelope + `queuedAt` (unacked local ops) |
-| `applied` | `opId` | `{ opId, spaceId, seq, appliedAt }` (dedupe) |
+| `applied` | `opId` | `{ opId, spaceId, seq, appliedAt, op? }` (dedupe/pending) |
 | `cursors` | `spaceId` | `{ spaceId, seq, updatedAt }` |
 | `meta` | `key` | `{ key, value }` (deviceId, …) |
 
 `TrellisStorage.openStore({ indexedDB?, dbName?, localStorage? })`
 resolves to a store with:
 
-- Spaces: `putSpace(space)`, `getSpace(id) → space|null`,
+- Spaces: `putSpace(space)` (initial/snapshot write; resets the
+  confirmed base to the given space — edits go through `localEdit`,
+  never `putSpace`), `getSpace(id) → space|null`,
   `listSpaces() → [{ id, name, bytes, noteCount, updatedAt }]`
   (newest first), `deleteSpace(id)` (local copy + its
   outbox/cursor/applied rows; never implies server deletion).
@@ -145,30 +153,54 @@ resolves to a store with:
   (HLC order, oldest first), `ackOps(opIds)`.
 - Cursor: `getCursor(spaceId)`, `setCursor(spaceId, seq, force?)`
   (monotonic; `force` only for snapshot restore).
-- `hasApplied(opId)`, `getMeta/setMeta`, `deviceId()` (stable,
-  minted once), `getPref/setPref`, `estimate()` (quota readout or
-  `null`), `close()`.
+- `hasApplied(opId)` (pending local ops count as applied),
+  `getMeta/setMeta`, `deviceId()` (stable, minted once in a single
+  readwrite transaction so concurrent callers/tabs agree),
+  `getPref/setPref`, `estimate()` (quota readout or `null`),
+  `close()`.
 
 The two edit paths are single IndexedDB transactions, so a crash
-cannot leave a half-applied edit:
+cannot leave a half-applied edit. Convergence model: the stored
+`space` is the optimistic view. While local ops are unconfirmed the
+record also carries `baseSpace` (last seq-confirmed state; omitted
+when nothing is pending, so steady state stores one copy), and each
+pending op's envelope is kept in its `applied` row (`seq: null`,
+`op`) until its echo arrives — acking the outbox does not end
+pending.
 
-- `localEdit(op)` — apply to the stored space + enqueue in outbox +
-  mark applied, atomically. The space must already exist
+- `localEdit(op)` — apply optimistically to the view + enqueue in
+  outbox + mark pending, atomically. The space must already exist
   (`putSpace` first). Returns `{ applied, reason, space }`. A
-  deterministically rejected op (e.g. cycle) is still queued, so
-  every device sees and rejects the same op in the same position.
-- `applyRemote(spaceId, ops)` — sort by `seq`, skip already-applied
-  opIds (including this device's own echoed ops), apply, mark
-  applied (rejected ops too: rejection is deterministic), advance
-  the cursor to the highest seq seen. Returns
-  `{ results, cursor, space }`.
+  locally rejected op (missing/tombstoned note, cycle, duplicate)
+  is neither queued nor marked and the rejection is returned to the
+  caller: the originator judged it against optimistic state, not
+  its eventual seq position, so queueing it could diverge.
+- `applyRemote(spaceId, ops)` — apply ops to the confirmed base in
+  contiguous `seq` order starting at `cursor + 1` (server seqs
+  start at 1), then rebase still-pending local ops (HLC order) on
+  top for the view. Own echoes are pending ops confirmed against
+  the base at their seq position — never skipped as duplicates —
+  so LWW follows seq order on the originator exactly as elsewhere.
+  Returns `{ results, cursor, space, gap }`. Cursor discipline:
+  only an op for this space occupying the next seq position
+  advances the cursor, applied or deterministically rejected there
+  (cycle/tombstoned/missing-note/duplicate opId). Wrong-space and
+  seq-less ops are reported (`wrong-space`/`invalid`), never
+  marked, never advance, never block. An invalid op (unknown
+  type/version) at the next seq blocks: unmarked, cursor stops
+  before it, later ops in the batch are `deferred`. A seq jump
+  returns `gap: { expectedSeq, receivedSeq }` and applies/marks
+  nothing at or past it; the transport re-pulls from the cursor.
+  Ops at or below the cursor are `duplicate` no-ops.
 
 Known limits: `applied` rows are not pruned yet (prune below a
 snapshot seq when compaction lands); `listOutbox`/`applyRemote` scan
 their stores in memory, fine at hackathon scale, revisit with
-indexes if op counts grow. Browser quota/durability behaviour is not
-covered by the headless fake-IndexedDB tests and needs an owner
-playtest in a real browser.
+indexes if op counts grow. While local ops are pending a space is
+stored twice (view + base). The fake IndexedDB serializes
+transactions, rolls back on abort and rejects requests on inactive
+transactions, but browser quota/durability behaviour is still not
+covered headlessly and needs an owner playtest in a real browser.
 
 ## Auth table (placeholder until backend lane G)
 
@@ -205,3 +237,17 @@ this command is the check of record and PRs quote its output.
   board #616/#617 specs. UI lane still runs on its stub until it
   rebases onto these APIs; sync lane H builds transport against the
   outbox/cursor contract.
+- 2026-12-26 (board #637, Tier B fixes to PR #3): convergence
+  rework — confirmed base + pending-local rebase (echoes confirm at
+  seq position, ack does not end pending), locally rejected ops no
+  longer queued/marked, contiguous-cursor discipline (wrong-space/
+  seq-less/invalid/gap ops never advance or get marked; invalid at
+  next seq blocks, gaps reported for re-pull), `deleteNote`
+  re-parenting preserves `tieNote`, single-transaction `deviceId`
+  mint, prototype-colliding ids handled via `hasOwn`/`setOwn`,
+  duplicate opId in a batch applied once, fake IndexedDB now
+  serializes transactions and rolls back on abort. Contract changes
+  for lanes H/UI: echo result is the seq-position outcome (not
+  `duplicate`), `applyRemote` returns `gap` and `deferred`/`gap`
+  result reasons (re-pull from cursor), `localEdit` rejections must
+  be surfaced to the user since the op never enters the log.

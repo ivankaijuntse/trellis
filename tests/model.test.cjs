@@ -118,4 +118,29 @@ check('deep chains do not overflow (iterative traversal)', () => {
   assert.equal(Model.wouldCycle(space, 'n' + (depth - 1), 'n0'), true);
 });
 
+check('deleteNote re-parenting preserves a pre-existing link tieNote', () => {
+  const space = spaceWithNotes(['p', 'mid', 'kid']);
+  Model.addLink(space, 'branch', 'p', 'kid', 'KEEP-ME');
+  Model.addLink(space, 'branch', 'p', 'mid');
+  Model.addLink(space, 'branch', 'mid', 'kid');
+  Model.deleteNote(space, 'mid');
+  assert.deepEqual(Model.parentsOf(space, 'kid'), ['p']);
+  assert.equal(space.links['branch:p:kid'].tieNote, 'KEEP-ME');
+});
+
+check('prototype-colliding ids are ordinary ids', () => {
+  const space = Model.createSpace({ id: 'space-proto' });
+  for (const id of ['toString', '__proto__', 'constructor']) {
+    Model.setOwn(space.notes, id, Model.createNote({ id, title: id }));
+  }
+  assert.equal(Model.addLink(space, 'branch', 'toString', '__proto__').ok, true);
+  assert.equal(Model.deleteNote(space, '__proto__'), true);
+  assert.equal(Object.prototype.hasOwnProperty.call(space.tombstones, '__proto__'), true);
+  assert.equal(Model.addLink(space, 'branch', 'constructor', '__proto__').reason, 'tombstoned');
+  assert.deepEqual(Model.validateSpace(space), []);
+  const roundTripped = Model.normalizeSpace(JSON.parse(JSON.stringify(space)));
+  assert.deepEqual(Object.keys(roundTripped.notes).sort(), ['constructor', 'toString']);
+  assert.deepEqual(Model.validateSpace(roundTripped), []);
+});
+
 console.log(`model.test.cjs: ${checks} checks passed`);

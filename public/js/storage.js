@@ -13,9 +13,21 @@
  *
  * The two multi-store operations are single transactions, so a crash
  * can never leave a half-applied edit:
- *   localEdit(spaceId, op)     apply + enqueue outbox + mark applied
- *   applyRemote(spaceId, ops)  skip applied, apply in seq order,
- *                              mark applied, advance cursor
+ *   localEdit(op)              optimistic apply + enqueue outbox +
+ *                              mark pending (rejected ops: neither)
+ *   applyRemote(spaceId, ops)  apply in contiguous seq order onto
+ *                              the confirmed base, then rebase any
+ *                              still-pending local ops on top
+ *
+ * Convergence model: the stored `space` is the optimistic view.
+ * While local ops are unconfirmed, the record also carries
+ * `baseSpace`, the last seq-confirmed state, and each pending op's
+ * envelope lives in its `applied` row (seq: null) until its echo
+ * arrives -- acking the outbox does not end pending. An echo is
+ * applied to the base at its seq position (never skipped as a
+ * duplicate), so field LWW follows seq order on the originator
+ * exactly as on every other device. With nothing pending, base and
+ * view coincide and only the view is stored.
  * Sync transport (lane H) only reads the outbox, acks pushed opIds,
  * and hands pulled ops to applyRemote. It never writes spaces itself.
  *
@@ -147,13 +159,17 @@
         return requestToPromise(tx.objectStore(storeName).delete(key));
       }
 
-      function spaceRecord(space) {
-        return {
+      // baseSpace is stored only while local ops are pending (see
+      // header); omit it when base and view coincide.
+      function spaceRecord(space, baseSpace) {
+        var record = {
           id: space.id,
           space: space,
           bytes: spaceBytes(space),
           updatedAt: space.updatedAt,
         };
+        if (baseSpace) record.baseSpace = baseSpace;
+        return record;
       }
 
       var store = {
@@ -291,46 +307,86 @@
         },
 
         /* ---------- atomic edit paths ---------- */
-        // Local edit: apply to the stored space, enqueue for push and
-        // mark applied, all in one transaction. The space must
-        // already exist (putSpace first). Returns the apply result
-        // plus the updated space.
+        // Local edit: apply optimistically to the stored view,
+        // enqueue for push and mark pending, all in one transaction.
+        // The space must already exist (putSpace first). A locally
+        // rejected op is neither queued nor marked: the originator
+        // rejected it against optimistic state, not its eventual seq
+        // position, so queueing it could make other devices apply an
+        // edit the originator then skips. The rejection is surfaced
+        // to the caller instead. Returns { applied, reason, space }.
         localEdit: function (op) {
           var problems = Oplog.validateOp(op);
           if (problems.length) {
             return Promise.reject(new Error('invalid op: ' + problems.join('; ')));
           }
           return transact(['spaces', 'outbox', 'applied'], 'readwrite', function (tx) {
-            return get(tx, 'spaces', op.spaceId).then(function (record) {
+            return Promise.all([
+              get(tx, 'spaces', op.spaceId),
+              get(tx, 'applied', op.opId),
+            ]).then(function (rows) {
+              var record = rows[0];
               if (!record) throw new Error('no such space: ' + op.spaceId);
-              var space = Model.normalizeSpace(record.space);
-              var result = Oplog.applyOp(space, op);
-              var queued = Model.clone(op);
+              var view = Model.normalizeSpace(record.space);
+              if (rows[1]) {
+                return { applied: false, reason: 'duplicate', space: view };
+              }
+              var result = Oplog.applyOp(view, op);
+              if (!result.applied) {
+                return { applied: false, reason: result.reason, space: view };
+              }
+              // Confirmed base: the stored one, or the pre-edit view
+              // when this is the first pending op.
+              var base = record.baseSpace
+                ? Model.normalizeSpace(record.baseSpace)
+                : Model.normalizeSpace(record.space);
+              var envelope = Model.clone(op);
+              delete envelope.seq; // seq is server-assigned only
+              var queued = Model.clone(envelope);
               queued.queuedAt = Date.now();
               return Promise.all([
-                put(tx, 'spaces', spaceRecord(space)),
+                put(tx, 'spaces', spaceRecord(view, base)),
                 put(tx, 'outbox', queued),
                 put(tx, 'applied', {
                   opId: op.opId,
                   spaceId: op.spaceId,
-                  seq: typeof op.seq === 'number' ? op.seq : null,
+                  seq: null, // pending until the echo confirms it
                   appliedAt: Date.now(),
+                  op: envelope, // kept for rebase past outbox ack
                 }),
               ]).then(function () {
-                return { applied: result.applied, reason: result.reason, space: space };
+                return { applied: true, reason: result.reason, space: view };
               });
             });
           });
         },
 
-        // Remote pull: apply ops in seq order, skipping any already
-        // applied (including this device's own echoed ops), then
-        // advance the cursor to the highest seq seen. One
-        // transaction: space, applied marks and cursor move together
-        // or not at all. Ops must carry seq (server-assigned).
+        // Remote pull: apply ops to the confirmed base in contiguous
+        // seq order starting at cursor+1, then rebase still-pending
+        // local ops (HLC order) onto the result for the view. One
+        // transaction: base/view, applied marks and cursor move
+        // together or not at all. Ops must carry seq (server-assigned,
+        // starting at 1).
+        //
+        // Cursor/applied discipline: only an op for this space that
+        // occupies the next seq position advances the cursor, whether
+        // it applied or was deterministically rejected there (cycle,
+        // tombstoned, missing-note, duplicate opId). Wrong-space and
+        // seq-less ops are reported, never marked, never advance, and
+        // do not block. An invalid op (e.g. newer version) at the
+        // next seq blocks: it is not marked and the cursor stops
+        // before it, so an upgraded client re-pulls it; later ops in
+        // the batch are 'deferred'. A seq jump is a 'gap' (returned
+        // as { expectedSeq, receivedSeq }): nothing at or past the
+        // gap is applied or marked, and the caller re-pulls from the
+        // cursor. Own echoes are pending ops confirmed at their seq
+        // position, not duplicates. Returns
+        // { results, cursor, space, gap }.
         applyRemote: function (spaceId, ops) {
           var sorted = ops.slice().sort(function (a, b) {
-            return (a.seq || 0) - (b.seq || 0);
+            var sa = a && typeof a.seq === 'number' ? a.seq : Infinity;
+            var sb = b && typeof b.seq === 'number' ? b.seq : Infinity;
+            return sa - sb;
           });
           return transact(
             ['spaces', 'applied', 'cursors'], 'readwrite', function (tx) {
@@ -342,39 +398,124 @@
                 var record = rows[0];
                 if (!record) throw new Error('no such space: ' + spaceId);
                 var cursor = rows[1] ? rows[1].seq : 0;
-                var appliedIds = {};
-                rows[2].forEach(function (row) { appliedIds[row.opId] = true; });
-                var space = Model.normalizeSpace(record.space);
+                var appliedById = new Map();
+                var pending = new Map(); // opId -> envelope, this space
+                rows[2].forEach(function (row) {
+                  appliedById.set(row.opId, row);
+                  if (row.spaceId === spaceId && row.seq === null && row.op) {
+                    pending.set(row.opId, row.op);
+                  }
+                });
+                // No stored base means nothing was pending when the
+                // record was written, so view and base coincide.
+                var base = Model.normalizeSpace(record.baseSpace || record.space);
                 var results = [];
                 var writes = [];
-                sorted.forEach(function (op) {
-                  if (typeof op.seq === 'number') {
-                    cursor = Math.max(cursor, op.seq);
-                  }
-                  if (appliedIds[op.opId]) {
-                    results.push({ opId: op.opId, applied: false, reason: 'duplicate' });
-                    return;
-                  }
-                  var result = Oplog.applyOp(space, op);
-                  result.opId = op.opId;
-                  results.push(result);
-                  // Mark even rejected ops applied: rejection is
-                  // deterministic, replaying would reject again.
-                  writes.push(put(tx, 'applied', {
+                var batchSeen = new Set();
+                var gap = null;
+                var stopped = false;
+
+                function markConfirmed(op) {
+                  var row = {
                     opId: op.opId,
                     spaceId: spaceId,
-                    seq: typeof op.seq === 'number' ? op.seq : null,
+                    seq: op.seq,
                     appliedAt: Date.now(),
-                  }));
+                  };
+                  appliedById.set(op.opId, row);
+                  pending.delete(op.opId);
+                  writes.push(put(tx, 'applied', row));
+                }
+
+                sorted.forEach(function (op) {
+                  var opId = op && typeof op.opId === 'string' ? op.opId : null;
+                  if (stopped) {
+                    results.push({ opId: opId, applied: false, reason: 'deferred' });
+                    return;
+                  }
+                  if (op && typeof op.spaceId === 'string' && op.spaceId !== spaceId) {
+                    results.push({ opId: opId, applied: false, reason: 'wrong-space' });
+                    return;
+                  }
+                  var seqValid = !!op && Number.isInteger(op.seq) && op.seq >= 1;
+                  if (!seqValid) {
+                    results.push({
+                      opId: opId, applied: false, reason: 'invalid',
+                      problems: Oplog.validateOp(op).concat(
+                        op && op.seq === undefined ? ['op.seq missing'] : []),
+                    });
+                    return;
+                  }
+                  if (op.seq <= cursor) {
+                    // Already reflected in the base (redelivery or a
+                    // snapshot cursor). Never re-apply out of order.
+                    var problems = Oplog.validateOp(op);
+                    if (problems.length) {
+                      results.push({
+                        opId: opId, applied: false, reason: 'invalid',
+                        problems: problems,
+                      });
+                      return;
+                    }
+                    if (!appliedById.has(op.opId) ||
+                        appliedById.get(op.opId).seq === null) {
+                      markConfirmed(op);
+                    }
+                    batchSeen.add(op.opId);
+                    results.push({ opId: opId, applied: false, reason: 'duplicate' });
+                    return;
+                  }
+                  if (op.seq > cursor + 1) {
+                    gap = { expectedSeq: cursor + 1, receivedSeq: op.seq };
+                    results.push({ opId: opId, applied: false, reason: 'gap' });
+                    stopped = true;
+                    return;
+                  }
+                  // op.seq === cursor + 1: this op occupies the next
+                  // position in the log.
+                  var invalid = Oplog.validateOp(op);
+                  if (invalid.length) {
+                    results.push({
+                      opId: opId, applied: false, reason: 'invalid',
+                      problems: invalid,
+                    });
+                    stopped = true; // cursor stops before it
+                    return;
+                  }
+                  var existing = appliedById.get(op.opId);
+                  if (batchSeen.has(op.opId) ||
+                      (existing && existing.seq !== null)) {
+                    // Same opId already confirmed (in this batch or
+                    // earlier): the log entry is a no-op, but it does
+                    // occupy its seq position.
+                    results.push({ opId: opId, applied: false, reason: 'duplicate' });
+                  } else {
+                    // Fresh op, or own pending echo confirmed here.
+                    var result = Oplog.applyOp(base, op);
+                    result.opId = op.opId;
+                    results.push(result);
+                    markConfirmed(op);
+                  }
+                  batchSeen.add(op.opId);
+                  cursor = op.seq;
                 });
-                writes.push(put(tx, 'spaces', spaceRecord(space)));
+
+                // Rebase: view = confirmed base + pending local ops.
+                var view = Model.normalizeSpace(base);
+                Array.from(pending.values())
+                  .sort(Oplog.compareOps)
+                  .forEach(function (op) { Oplog.applyOp(view, op); });
+                writes.push(put(tx, 'spaces',
+                  spaceRecord(view, pending.size ? base : null)));
                 writes.push(put(tx, 'cursors', {
                   spaceId: spaceId,
                   seq: cursor,
                   updatedAt: Date.now(),
                 }));
                 return Promise.all(writes).then(function () {
-                  return { results: results, cursor: cursor, space: space };
+                  return {
+                    results: results, cursor: cursor, space: view, gap: gap,
+                  };
                 });
               });
             });
@@ -395,13 +536,18 @@
           });
         },
 
-        // Stable per-device id, minted once and kept in meta.
+        // Stable per-device id, minted once and kept in meta. One
+        // readwrite transaction (get, put-if-absent) so concurrent
+        // callers -- including other tabs, whose transactions
+        // IndexedDB serializes -- all observe the same id.
         deviceId: function () {
-          var self = this;
-          return self.getMeta('deviceId').then(function (existing) {
-            if (existing) return existing;
-            var id = Model.newId('device');
-            return self.setMeta('deviceId', id).then(function () { return id; });
+          return transact(['meta'], 'readwrite', function (tx) {
+            return get(tx, 'meta', 'deviceId').then(function (record) {
+              if (record && record.value) return record.value;
+              var id = Model.newId('device');
+              return put(tx, 'meta', { key: 'deviceId', value: id })
+                .then(function () { return id; });
+            });
           });
         },
 
