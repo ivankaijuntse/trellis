@@ -293,12 +293,14 @@
     var message = (err && err.message) || 'unknown';
     return store.listOutbox(spaceId).then(
       function (ops) {
+        if (!signedInEmail) return;
         setStatus(
           'Sync error: ' + message + ' (' + ops.length +
           ' queued; edits are safe on this device.)'
         );
       },
       function () {
+        if (!signedInEmail) return;
         setStatus(
           'Sync error: ' + message +
           ' (edits are safe on this device.)'
