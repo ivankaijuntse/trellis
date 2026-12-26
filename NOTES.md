@@ -121,6 +121,12 @@ Conflict rules (deterministic, in `TrellisOplog.applyOp`):
 - Hybrid logical clock: `createClock(deviceId)` with `tick()` /
   `receive(remoteHlc)`; ordering is wall → counter → deviceId.
   `formatHlc`/`parseHlc` give a sortable string form.
+- `note.create` `payload.createdAt` is optional; when absent (or
+  non-finite) apply derives `createdAt`/`updatedAt` from
+  `op.hlc.wall`, never from `Date.now()` at apply time, so every
+  device — and the originator when its echo confirms — derives the
+  identical value. All other apply-time timestamps likewise come
+  from `op.hlc.wall`.
 
 Push/pull limits the transport must honour: batch cap 50 ops /
 256KB per push call; pull `limit <= 200` ops per cursor page.
@@ -193,6 +199,17 @@ pending.
   nothing at or past it; the transport re-pulls from the cursor.
   Ops at or below the cursor are `duplicate` no-ops.
 
+Snapshot-restore guard (contract, for whoever implements restore):
+a snapshot restore / forced `setCursor` must not jump the cursor
+over unconfirmed pending local ops. An own echo arriving at
+`seq <= cursor` is treated as a `duplicate` no-op, so jumping past
+a pending op's eventual seq would drop its confirmation: the op
+would stay pending forever (or be lost when the snapshot base
+replaces the view) instead of confirming against the base at its
+seq position. Restore must first confirm, replay, or explicitly
+discard pending ops, and only then move the cursor. This is a
+contract guard only; apply order is unchanged.
+
 Known limits: `applied` rows are not pruned yet (prune below a
 snapshot seq when compaction lands); `listOutbox`/`applyRemote` scan
 their stores in memory, fine at hackathon scale, revisit with
@@ -251,3 +268,12 @@ this command is the check of record and PRs quote its output.
   `duplicate`), `applyRemote` returns `gap` and `deferred`/`gap`
   result reasons (re-pull from cursor), `localEdit` rejections must
   be surfaced to the user since the op never enters the log.
+- 2026-12-26 (board #658, Tier B advisory #644 on PR #3):
+  `note.create` without `payload.createdAt` now derives
+  `createdAt`/`updatedAt` from `op.hlc.wall` in `applyOp` instead
+  of `Date.now()` at apply time (devices diverged; originator value
+  shifted on echo); regression test applies the same create op at
+  two wall times. Also documented the snapshot-restore guard
+  above: restore/forced `setCursor` must not jump over unconfirmed
+  pending ops. No payload/contract shape change (`createdAt`
+  stays optional).

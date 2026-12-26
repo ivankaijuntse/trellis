@@ -217,6 +217,11 @@
           return { applied: false, reason: 'tombstoned' };
         }
         if (note) return { applied: false, reason: 'duplicate' };
+        // payload.createdAt is contract-optional; fall back to the
+        // op's HLC wall, never Date.now() at apply time, so every
+        // device (and the originator's echo) derives the same value.
+        var createdAt = typeof p.createdAt === 'number' &&
+          Number.isFinite(p.createdAt) ? p.createdAt : op.hlc.wall;
         Model.setOwn(space.notes, p.noteId, Model.createNote({
           id: p.noteId,
           title: p.title,
@@ -226,8 +231,8 @@
           color: p.color,
           pinned: p.pinned,
           collapsed: p.collapsed,
-          createdAt: p.createdAt,
-          updatedAt: p.createdAt,
+          createdAt: createdAt,
+          updatedAt: createdAt,
         }));
         break;
       }

@@ -160,13 +160,41 @@ check('two devices applying the same seq order converge', () => {
     b('edge.add', { kind: 'branch', fromId: 'n1', toId: 'n2' }),
     a('edge.add', { kind: 'branch', fromId: 'n2', toId: 'n1' }), // cycle, rejected everywhere
   ].map((op, i) => ({ ...op, seq: i + 1 }));
-  const spaceA = Model.createSpace({ id: 'space-1' });
-  const spaceB = Model.createSpace({ id: 'space-1' });
+  const spaceA = Model.createSpace({ id: 'space-1', createdAt: 1000 });
+  const spaceB = Model.createSpace({ id: 'space-1', createdAt: 1000 });
   Oplog.applyOps(spaceA, log);
   Oplog.applyOps(spaceB, log.slice().reverse().sort((x, y) => x.seq - y.seq));
   assert.equal(JSON.stringify(spaceA), JSON.stringify(spaceB));
   assert.equal(spaceA.notes.n1.title, 'B edit');
   assert.equal(Model.listLinks(spaceA).length, 1);
+});
+
+check('note.create without createdAt derives it from op.hlc.wall deterministically', () => {
+  const { op } = setup(); // clock wall is fixed at 1000
+  const create = op('note.create', { noteId: 'n1', title: 'One' });
+  const realNow = Date.now;
+  try {
+    // Same op applied at two different wall times (two devices, or
+    // originator vs its echo) must yield identical timestamps.
+    Date.now = () => 111111;
+    const spaceA = Model.createSpace({ id: 'space-1', createdAt: 1000 });
+    assert.equal(Oplog.applyOp(spaceA, create).applied, true);
+    Date.now = () => 999999;
+    const spaceB = Model.createSpace({ id: 'space-1', createdAt: 1000 });
+    assert.equal(Oplog.applyOp(spaceB, create).applied, true);
+    assert.equal(spaceA.notes.n1.createdAt, create.hlc.wall);
+    assert.equal(spaceA.notes.n1.updatedAt, create.hlc.wall);
+    assert.equal(spaceB.notes.n1.createdAt, spaceA.notes.n1.createdAt);
+    assert.equal(spaceB.notes.n1.updatedAt, spaceA.notes.n1.updatedAt);
+  } finally {
+    Date.now = realNow;
+  }
+  // An explicit payload createdAt is still honoured as-is.
+  const explicit = op('note.create', { noteId: 'n2', createdAt: 4242 });
+  const spaceC = Model.createSpace({ id: 'space-1', createdAt: 1000 });
+  assert.equal(Oplog.applyOp(spaceC, explicit).applied, true);
+  assert.deepEqual(
+    [spaceC.notes.n2.createdAt, spaceC.notes.n2.updatedAt], [4242, 4242]);
 });
 
 check('prototype-colliding note ids apply, edit and tombstone normally', () => {
