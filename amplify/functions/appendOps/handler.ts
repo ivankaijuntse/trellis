@@ -1,13 +1,12 @@
-import { createHash } from 'node:crypto';
 import { TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
 import type { Schema } from '../../data/resource';
 // @ts-expect-error plain-JS shared core, bundled by Amplify/esbuild
-import { validateBatch, planAppend, roleFor, canAppend, requireRole, codedError } from '../shared/ops-core.mjs';
+import { validateBatch, planAppend, roleFor, canAppend, requireRole, codedError, opHash, uniqueBySeq, writeOpRows } from '../shared/ops-core.mjs';
 // @ts-expect-error plain-JS shared helpers, bundled by Amplify/esbuild
 import { doc, tables, callerId, parseJsonArg, getSpace, getMember, getHeadSeq, getAnchor, getOp } from '../shared/dynamo.mjs';
 
 /*
- * appendOps(spaceId, ops) — board #617/#628, hardened #650.
+ * appendOps(spaceId, ops) — board #617/#628, hardened #650/#660.
  *
  * Dedupe is anchored, not indexed: each accepted op gets an
  * OpDedupe row keyed spaceId+opId, written in the same transaction
@@ -20,10 +19,6 @@ import { doc, tables, callerId, parseJsonArg, getSpace, getMember, getHeadSeq, g
  * the two, the client's retry finds the anchors, verifies the op
  * hash, and repairs any missing op rows at their anchored seq.
  */
-function opHash(op: any): string {
-  return createHash('sha256').update(JSON.stringify(op)).digest('hex');
-}
-
 function opItem(spaceId: string, userId: string, op: any, now: string) {
   return {
     __typename: 'Op',
@@ -132,37 +127,58 @@ export const handler: Schema['appendOps']['functionHandler'] = async (event) => 
 
     // Transaction 2: op rows for new ops, plus repair of anchored
     // ops whose row is missing (crash between transactions).
-    const anchored = ops.filter((op: any) => existingByOpId.has(op.opId));
+    // Anchored ops are deduped by opId first (board #660): a
+    // duplicate in the batch must not enter the write twice.
+    // actorId always comes from the caller (new ops) or the
+    // anchor (repairs), never from the client op.
+    const anchoredByOpId = new Map<string, any>();
+    ops.forEach((op: any, i: number) => {
+      if (existingByOpId.has(op.opId) && !anchoredByOpId.has(op.opId)) {
+        anchoredByOpId.set(op.opId, { op, anchor: anchors[i] });
+      }
+    });
     const missing = (
       await Promise.all(
-        anchored.map(async (op: any) => {
+        [...anchoredByOpId.values()].map(async ({ op, anchor }: any) => {
           const seq = existingByOpId.get(op.opId);
           const row = await getOp(spaceId, seq);
-          const anchor = anchors[ops.indexOf(op)];
+          if (row && row.opId !== op.opId) {
+            throw codedError(
+              'TRANSIENT',
+              'seq ' + seq + ' already holds a different op'
+            );
+          }
           return row
             ? null
             : Object.assign({}, op, { seq, actorId: anchor.actorId });
         })
       )
     ).filter(Boolean);
-    const toWrite = [...plan.newOps, ...missing];
-    if (toWrite.length > 0) {
-      await doc.send(
-        new TransactWriteCommand({
-          TransactItems: toWrite.map((op: any) => ({
-            Put: {
-              TableName: tables.op,
-              Item: opItem(spaceId, op.actorId || userId, op, now),
-              ConditionExpression: 'attribute_not_exists(seq)',
-            },
-          })),
-        })
-      ).catch((err: any) => {
-        // A concurrent retry may have repaired/written the same
-        // rows first; anchored seqs make that outcome identical.
-        if (!err || err.name !== 'TransactionCanceledException') throw err;
-      });
-    }
+    const toWrite = uniqueBySeq([
+      ...plan.newOps.map((op: any) =>
+        Object.assign({}, op, { actorId: userId })
+      ),
+      ...missing,
+    ]);
+    // Never swallow a cancelled write as success (board #660):
+    // writeOpRows re-reads, retries only the rows still missing,
+    // and throws TRANSIENT if they cannot be landed, so accepted
+    // seqs always have their op rows behind them.
+    await writeOpRows(toWrite, {
+      transact: (rows: any[]) =>
+        doc.send(
+          new TransactWriteCommand({
+            TransactItems: rows.map((op: any) => ({
+              Put: {
+                TableName: tables.op,
+                Item: opItem(spaceId, op.actorId, op, now),
+                ConditionExpression: 'attribute_not_exists(seq)',
+              },
+            })),
+          })
+        ),
+      readRow: (op: any) => getOp(spaceId, op.seq),
+    });
     return { spaceId, headSeq: plan.headSeq, results: plan.results };
   }
   throw codedError('TRANSIENT', 'appendOps contention retry exhausted');

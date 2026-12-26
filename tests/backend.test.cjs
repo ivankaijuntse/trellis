@@ -218,6 +218,143 @@ async function main() {
   });
 
 
+  check('dedupe anchor hash matches on lost-response retry (board #660)', () => {
+    const client = op('note.create', { noteId: 'note-1', title: 't' });
+    // Anchor is stored over the planned op (server seq/actorId
+    // stamped) and verified against the bare client op on retry.
+    const stored = Object.assign({}, client, { seq: 9, actorId: 'user-1' });
+    assert.strictEqual(core.opHash(stored), core.opHash(client));
+    // Key order and unknown top-level fields do not change it.
+    const reordered = {
+      clientTs: client.clientTs,
+      payload: { title: 't', noteId: 'note-1' },
+      type: client.type,
+      hlc: { deviceId: 'device-a', counter: client.hlc.counter, wall: client.hlc.wall },
+      deviceId: client.deviceId,
+      spaceId: client.spaceId,
+      opId: client.opId,
+      v: 1,
+      actorId: null,
+      extraTopLevel: 'ignored',
+    };
+    assert.strictEqual(core.opHash(reordered), core.opHash(client));
+    // Different content still hashes differently.
+    const other = Object.assign({}, client, {
+      payload: { noteId: 'note-1', title: 'other' },
+    });
+    assert.notStrictEqual(core.opHash(other), core.opHash(client));
+  });
+
+  check('in-batch duplicate opId with different content rejected (board #660)', () => {
+    const a = op();
+    const evil = Object.assign({}, a, {
+      payload: { noteId: 'note-x', title: 'evil' },
+    });
+    assert.throws(
+      () => core.planAppend({ existingByOpId: {}, headSeq: 0, ops: [a, evil] }),
+      /different content/
+    );
+    assert.throws(
+      () => core.planAppend({
+        existingByOpId: new Map([[a.opId, 3]]), headSeq: 3, ops: [a, evil],
+      }),
+      /different content/
+    );
+    // Identical duplicates still dedupe, and write rows dedupe by seq.
+    const plan = core.planAppend({ existingByOpId: {}, headSeq: 0, ops: [a, Object.assign({}, a)] });
+    assert.strictEqual(plan.newOps.length, 1);
+    assert.deepStrictEqual(
+      core.uniqueBySeq([
+        { seq: 1, opId: 'a' }, { seq: 1, opId: 'a' }, { seq: 2, opId: 'b' },
+      ]).map((r) => r.seq),
+      [1, 2]
+    );
+    assert.throws(
+      () => core.uniqueBySeq([{ seq: 1, opId: 'a' }, { seq: 1, opId: 'b' }]),
+      /different op/
+    );
+  });
+
+  check('actorId spoofing and server fields rejected (board #660)', () => {
+    assert.throws(
+      () => core.validateBatch('space-1', [op('note.create', { noteId: 'n' }, { actorId: 'victim' })]),
+      /actorId is server-assigned/
+    );
+    // Contract envelope actorId: null stays valid.
+    core.validateBatch('space-1', [op('note.create', { noteId: 'n' }, { actorId: null })]);
+    assert.throws(
+      () => core.validateBatch('space-1', [op('note.create', { noteId: 'n' }, { createdAt: 'x' })]),
+      /createdAt is server-assigned/
+    );
+    assert.throws(
+      () => core.validateBatch('space-1', [op('note.create', { noteId: 'n' }, { clientTs: 'soon' })]),
+      /clientTs/
+    );
+    assert.throws(
+      () => core.validateBatch('space-1', [op('note.create', { noteId: 'n' }, { deviceId: 'd'.repeat(201) })]),
+      /deviceId/
+    );
+  });
+
+  // Transaction 2 must not report success for unwritten rows.
+  {
+    const rows = [{ seq: 1, opId: 'a' }, { seq: 2, opId: 'b' }];
+    const cancel = () => {
+      const err = new Error('cancelled');
+      err.name = 'TransactionCanceledException';
+      return err;
+    };
+    let calls = 0;
+    await core.writeOpRows(rows, {
+      transact: async (pending) => {
+        calls += 1;
+        if (calls === 1) throw cancel();
+        // Only the still-missing row is retried.
+        assert.deepStrictEqual(pending.map((r) => r.seq), [2]);
+      },
+      readRow: async (row) => (row.seq === 1 ? { opId: 'a' } : null),
+    });
+    assert.strictEqual(calls, 2);
+    checks += 1;
+    console.log('ok - tx2 cancel re-reads and retries missing rows only (board #660)');
+
+    await assert.rejects(
+      () => core.writeOpRows(rows, {
+        transact: async () => { throw cancel(); },
+        readRow: async () => null,
+      }),
+      /still missing/
+    );
+    checks += 1;
+    console.log('ok - tx2 persistent cancel throws, never success (board #660)');
+
+    await assert.rejects(
+      () => core.writeOpRows(rows, {
+        transact: async () => { throw cancel(); },
+        readRow: async () => ({ opId: 'other' }),
+      }),
+      /different op/
+    );
+    checks += 1;
+    console.log('ok - tx2 seq held by different op throws (board #660)');
+  }
+
+  check('opsSince consistent read, no schema-level auth (board #660)', () => {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const read = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
+    assert.ok(read('amplify/functions/opsSince/handler.ts').includes('ConsistentRead: true'));
+    const data = read('amplify/data/resource.ts');
+    // Only the two custom operations keep allow.authenticated();
+    // the schema-level grant is gone.
+    assert.strictEqual((data.match(/allow\.authenticated\(\)/g) || []).length, 2);
+    const handler = read('amplify/functions/appendOps/handler.ts');
+    assert.ok(handler.includes('writeOpRows'), 'tx2 goes through writeOpRows');
+    assert.ok(!handler.includes('op.actorId || userId'), 'no client actorId fallback');
+    assert.ok(!handler.includes('createHash'), 'anchor hash lives in ops-core');
+  });
+
+
   console.log('\nbackend: ' + checks + ' checks passed');
 }
 

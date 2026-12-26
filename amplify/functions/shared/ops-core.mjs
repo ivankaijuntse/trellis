@@ -14,6 +14,8 @@
  * with deduped: true.
  */
 
+import { createHash } from 'node:crypto';
+
 export const MAX_BATCH_OPS = 50;
 export const MAX_BATCH_BYTES = 256 * 1024;
 export const MAX_PULL_LIMIT = 200;
@@ -114,7 +116,7 @@ export function validateOp(op, spaceId, now) {
   if (op.spaceId !== spaceId) {
     throw codedError('BAD_OP', 'op.spaceId must match the target space');
   }
-  if (typeof op.deviceId !== 'string' || !op.deviceId) {
+  if (typeof op.deviceId !== 'string' || !op.deviceId || op.deviceId.length > 200) {
     throw codedError('BAD_OP', 'op.deviceId is required');
   }
   if (!OP_TYPES.includes(op.type)) {
@@ -148,6 +150,24 @@ export function validateOp(op, spaceId, now) {
   if (op.seq !== undefined) {
     throw codedError('BAD_OP', 'op.seq is server-assigned');
   }
+  // actorId is server-attributed from the caller/anchor (board
+  // #660): a client-supplied non-null actorId would let an editor
+  // attribute ops to another user. The contract envelope carries
+  // actorId: null until the server stamps it.
+  if (op.actorId !== undefined && op.actorId !== null) {
+    throw codedError('BAD_OP', 'op.actorId is server-assigned');
+  }
+  for (const field of ['createdAt', 'updatedAt', '__typename']) {
+    if (op[field] !== undefined) {
+      throw codedError('BAD_OP', 'op.' + field + ' is server-assigned');
+    }
+  }
+  if (
+    op.clientTs !== undefined &&
+    (!isFiniteNumber(op.clientTs) || op.clientTs < 0)
+  ) {
+    throw codedError('BAD_OP', 'op.clientTs must be a finite number');
+  }
   return op;
 }
 
@@ -175,6 +195,104 @@ export function validateBatch(spaceId, ops, now) {
   return ops;
 }
 
+
+/*
+ * Canonical op content + dedupe-anchor hash (board #660).
+ * The anchor hash is stored over the planned op (which carries
+ * server seq/actorId) and verified against the client op on
+ * retry (which carries neither), so it must cover only the
+ * defined client fields, with object keys sorted recursively:
+ * key order or unknown top-level fields must not change it, and
+ * seq/actorId must never enter it.
+ */
+function canonicalValue(value) {
+  if (Array.isArray(value)) return value.map(canonicalValue);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value).sort()) {
+      if (value[key] !== undefined) out[key] = canonicalValue(value[key]);
+    }
+    return out;
+  }
+  return value;
+}
+
+const OP_CONTENT_FIELDS = [
+  'v', 'opId', 'spaceId', 'deviceId', 'type', 'payload', 'hlc', 'clientTs',
+];
+
+export function canonicalOp(op) {
+  const content = {};
+  for (const field of OP_CONTENT_FIELDS) {
+    if (op[field] !== undefined) content[field] = canonicalValue(op[field]);
+  }
+  return JSON.stringify(content);
+}
+
+export function opHash(op) {
+  return createHash('sha256').update(canonicalOp(op)).digest('hex');
+}
+
+// One row per seq for transaction writes: duplicate anchored
+// opIds in a batch must not put duplicate keys in one
+// TransactWriteItems list (DynamoDB rejects the whole call).
+export function uniqueBySeq(rows) {
+  const bySeq = new Map();
+  for (const row of rows) {
+    const prior = bySeq.get(row.seq);
+    if (prior && prior.opId !== row.opId) {
+      throw codedError(
+        'TRANSIENT',
+        'seq ' + row.seq + ' already holds a different op'
+      );
+    }
+    if (!prior) bySeq.set(row.seq, row);
+  }
+  return [...bySeq.values()];
+}
+
+/*
+ * Write op rows (transaction 2) without ever reporting success
+ * for rows that are not there (board #660). A cancelled
+ * transaction is re-read row by row: rows a concurrent repair
+ * already wrote (matching opId) are done, missing rows are
+ * retried, and persistent cancellation throws TRANSIENT so the
+ * client retries against the dedupe anchors instead of seeing
+ * accepted seqs with permanent gaps behind them.
+ */
+export async function writeOpRows(rows, { transact, readRow, maxRounds }) {
+  let pending = uniqueBySeq(rows);
+  const rounds = maxRounds || 3;
+  for (let round = 0; round < rounds; round += 1) {
+    if (pending.length === 0) return;
+    try {
+      await transact(pending);
+      return;
+    } catch (err) {
+      if (!err || err.name !== 'TransactionCanceledException') throw err;
+      const stillMissing = [];
+      for (const row of pending) {
+        const existing = await readRow(row);
+        if (!existing) {
+          stillMissing.push(row);
+        } else if (existing.opId !== row.opId) {
+          throw codedError(
+            'TRANSIENT',
+            'seq ' + row.seq + ' already holds a different op'
+          );
+        }
+      }
+      pending = stillMissing;
+    }
+  }
+  if (pending.length > 0) {
+    throw codedError(
+      'TRANSIENT',
+      'op rows still missing after ' + rounds + ' write rounds; retry append'
+    );
+  }
+}
+
 /*
  * Plan one append against current server state.
  *   existingByOpId: { [opId]: seq } for ops already in the log
@@ -195,7 +313,22 @@ export function planAppend({ existingByOpId, headSeq, ops }) {
   let seq = headSeq;
   const results = [];
   const newOps = [];
+  // Same opId twice in one batch must carry identical content
+  // (board #660): silently deduping a different payload would
+  // drop an op while reporting deduped: true.
+  const batchContent = new Map();
   for (const op of ops) {
+    const content = canonicalOp(op);
+    if (
+      batchContent.has(op.opId) &&
+      batchContent.get(op.opId) !== content
+    ) {
+      throw codedError(
+        'BAD_OP',
+        'opId ' + op.opId + ' was already used with different content'
+      );
+    }
+    batchContent.set(op.opId, content);
     if (seen.has(op.opId)) {
       results.push({ opId: op.opId, seq: seen.get(op.opId), deduped: true });
       continue;

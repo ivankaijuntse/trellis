@@ -151,8 +151,11 @@ const schema = a
       .handler(a.handler.function(opsSince))
       .authorization((allow) => [allow.authenticated()]),
 
-  })
-  .authorization((allow) => [allow.authenticated()]);
+  });
+// No schema-level authorization (board #660): every model and
+// operation above carries its own rule, and a schema-wide
+// allow.authenticated() would silently grant the next model
+// added without one.
 
 export type Schema = ClientSchema<typeof schema>;
 

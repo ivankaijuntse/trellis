@@ -40,6 +40,11 @@ export const handler: Schema['opsSince']['functionHandler'] = async (event) => {
       ExpressionAttributeValues: { ':spaceId': spaceId, ':cursor': cursor },
       ScanIndexForward: true,
       Limit: limit,
+      // Strongly consistent like the point reads (board #660):
+      // an eventually-consistent page could skip a just-written
+      // seq while returning later ones, and a client advancing
+      // its cursor past the gap would lose that op.
+      ConsistentRead: true,
     })
   );
   const ops = (page.Items || []).map(opToEnvelope);
