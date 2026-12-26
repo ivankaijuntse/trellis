@@ -84,7 +84,12 @@
 
   function renderSpace() {
     if (!currentSpace) return;
-    els['space-name'].value = currentSpace.name;
+    // Rename saves only on change (blur/Enter), so a focused
+    // space-name input holds an unsaved draft: never overwrite
+    // it on re-render (e.g. the 30s sync pull landing mid-type).
+    if (document.activeElement !== els['space-name']) {
+      els['space-name'].value = currentSpace.name;
+    }
     var notes = Object.keys(currentSpace.notes).map(function (id) {
       return currentSpace.notes[id];
     });
@@ -278,14 +283,45 @@
     }
   }
 
+  // ensureSpace runs before the sync client, so its rejection
+  // never reaches the client's onStatus callback: surface it
+  // here with the outbox pending count, in the same shape
+  // onSyncStatus uses for sync errors, instead of letting
+  // syncAllSpaces swallow it silently.
+  function reportSyncError(spaceId, err) {
+    if (!signedInEmail) return Promise.resolve();
+    var message = (err && err.message) || 'unknown';
+    return store.listOutbox(spaceId).then(
+      function (ops) {
+        setStatus(
+          'Sync error: ' + message + ' (' + ops.length +
+          ' queued; edits are safe on this device.)'
+        );
+      },
+      function () {
+        setStatus(
+          'Sync error: ' + message +
+          ' (edits are safe on this device.)'
+        );
+      }
+    );
+  }
+
   // Ensure the owner-checked Space row exists, then push/pull.
   // The sync client coalesces concurrent runs per space.
   function syncOne(spaceId) {
     return store.getSpace(spaceId).then(function (space) {
       if (!space) return null;
-      return transport.ensureSpace(space).then(function () {
-        return syncClient.syncSpace(spaceId);
-      });
+      return transport.ensureSpace(space).then(
+        function () {
+          return syncClient.syncSpace(spaceId);
+        },
+        function (err) {
+          return reportSyncError(spaceId, err).then(function () {
+            throw err;
+          });
+        }
+      );
     }).then(function (summary) {
       if (spaceId === currentSpaceId) {
         return store.getSpace(spaceId).then(function (space) {
@@ -295,8 +331,10 @@
           var active = document.activeElement;
           var editing =
             active &&
-            els.notes.contains(active) &&
-            (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA');
+            (active === els['space-name'] ||
+              (els.notes.contains(active) &&
+                (active.tagName === 'INPUT' ||
+                  active.tagName === 'TEXTAREA')));
           if (!editing) renderSpace();
         });
       }
@@ -343,7 +381,8 @@
         return summaries.reduce(function (chain, summary) {
           return chain.then(function () {
             return syncOne(summary.id).catch(function () {
-              /* per-space status already reported */
+              /* per-space status already reported (sync client
+                 onStatus, or reportSyncError for ensureSpace) */
             });
           });
         }, Promise.resolve());
