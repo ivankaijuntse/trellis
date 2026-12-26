@@ -82,8 +82,56 @@
     return { x: note.x + 105, y: note.y + 42 };
   }
 
+  // A re-render replaces every note card, so a focused note
+  // field (e.g. tabbing into the body while a title save is
+  // still in flight) would lose its uncommitted draft and
+  // focus when the save completes and renderSpace runs.
+  // Capture the focused field before replacing the cards and
+  // restore draft, focus and selection on its replacement.
+  function captureFocusedNoteField() {
+    var active = document.activeElement;
+    if (!active || !els.notes.contains(active)) return null;
+    if (active.tagName !== 'INPUT' && active.tagName !== 'TEXTAREA') {
+      return null;
+    }
+    if (!active.dataset || !active.dataset.noteId) return null;
+    return {
+      noteId: active.dataset.noteId,
+      field: active.dataset.field,
+      value: active.value,
+      selectionStart: active.selectionStart,
+      selectionEnd: active.selectionEnd,
+    };
+  }
+
+  function restoreFocusedNoteField(draft) {
+    if (!draft) return;
+    var stack = Array.prototype.slice.call(els.notes.children);
+    while (stack.length) {
+      var node = stack.pop();
+      if (node.dataset && node.dataset.noteId === draft.noteId &&
+          node.dataset.field === draft.field) {
+        node.value = draft.value;
+        node.focus();
+        if (typeof node.setSelectionRange === 'function' &&
+            typeof draft.selectionStart === 'number') {
+          try {
+            node.setSelectionRange(
+              draft.selectionStart, draft.selectionEnd
+            );
+          } catch (err) { /* selection is best-effort */ }
+        }
+        return;
+      }
+      Array.prototype.forEach.call(node.children || [], function (child) {
+        stack.push(child);
+      });
+    }
+  }
+
   function renderSpace() {
     if (!currentSpace) return;
+    var draft = captureFocusedNoteField();
     // Rename saves only on change (blur/Enter), so a focused
     // space-name input holds an unsaved draft: never overwrite
     // it on re-render (e.g. the 30s sync pull landing mid-type).
@@ -118,6 +166,7 @@
     notes.forEach(function (note) {
       els.notes.appendChild(renderNote(note));
     });
+    restoreFocusedNoteField(draft);
   }
 
   function renderNote(note) {
@@ -133,6 +182,8 @@
     enableDrag(card, drag, note);
 
     var title = el('input');
+    title.dataset.noteId = note.id;
+    title.dataset.field = 'title';
     title.value = note.title;
     title.placeholder = 'Title';
     title.setAttribute('aria-label', 'Note title');
@@ -142,6 +193,8 @@
     card.appendChild(title);
 
     var body = el('textarea');
+    body.dataset.noteId = note.id;
+    body.dataset.field = 'body';
     body.value = note.body;
     body.placeholder = 'Write…';
     body.setAttribute('aria-label', 'Note body');
@@ -221,7 +274,11 @@
         setStatus('Edit not applied (' + result.reason + ').');
         return result;
       }
-      if ((spaceId || currentSpaceId) === currentSpaceId) {
+      // op.spaceId was captured when the edit started; if the
+      // user switched spaces while it was in flight, installing
+      // its result would render the old space under the new
+      // selection.
+      if (op.spaceId === currentSpaceId) {
         currentSpace = result.space;
         renderSpace();
       }
