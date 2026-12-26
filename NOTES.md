@@ -385,3 +385,22 @@ this command is the check of record and PRs quote its output.
   completed edit triggers. Behaviour pinned by the new
   fake-DOM suite `tests/app.test.cjs` (2 checks, fails on
   the pre-fix shell).
+- 2026-12-26 (board #681, salvage from PR #8 / board #669 onto
+  main `18afe38`): PR #8 was superseded by PR #6 (raw internal
+  DynamoDB tables for `SpaceMember`/`Op`/`OpDedupe`/
+  `SpaceCounter`, `Space` owner via `identityClaim('sub')`) and
+  closed unmerged; only its non-conflicting pieces landed here.
+  Root `package.json` now pins every dependency exactly
+  (`@aws-amplify/backend` 1.25.1, backend-cli 1.10.1, TypeScript
+  5.9.3 — TS 7 breaks data-schema conditional types — aws-cdk-lib
+  2.279.0, constructs 10.8.1, tsx 4.19.4 (already in the
+  lockfile via backend-deployer), `@types/node` 22.20.8,
+  handler `@aws-sdk/*` 3.1197.0) with `typecheck` / `synth` /
+  `test:backend` / `test` scripts, and `amplify/synth.ts` gives a
+  local-only CDK synth (dummy account/region, no AWS calls or
+  credentials; `backend.ts` now exports `backend` for it).
+  `npm ci`, `npm run typecheck`, `npm run synth`, and the test
+  suites are the pre-deploy gate; see `amplify/README.md`. No
+  deny-all GraphQL models and no `allow.owner()` without
+  `identityClaim('sub')` were reintroduced, and no guest/API-key
+  mode exists.
