@@ -424,6 +424,12 @@
     }).then(function (summary) {
       if (spaceId === currentSpaceId) {
         return store.getSpace(spaceId).then(function (space) {
+          // Re-check inside the callback: selection of another
+          // space may have completed while this read was
+          // pending, and installing this space would render it
+          // under that selection (edits would then target the
+          // selected space using these displayed notes).
+          if (!space || spaceId !== currentSpaceId) return;
           currentSpace = space;
           // Do not clobber a note being typed in when a pull
           // lands; the next render picks the remote state up.

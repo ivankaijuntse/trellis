@@ -13,7 +13,11 @@
  *     means native change never fires for it);
  *  4. Branch must capture its originating space, so switching
  *     spaces while note.create is pending cannot send the
- *     edge.add to the new space (board #702).
+ *     edge.add to the new space (board #702);
+ *  5. syncOne's post-sync reload must re-check the selection
+ *     inside its async callback, so a space switch completing
+ *     while the read is pending is not overwritten by the
+ *     stale space (board #704).
  */
 const assert = require('node:assert');
 const fs = require('node:fs');
@@ -91,12 +95,14 @@ async function flush() {
 
 // Boot app.js fresh with two spaces; localEdit stays pending
 // until the test resolves it, modelling a slow async save.
-async function boot() {
+async function boot(options) {
+  const live = !!(options && options.live);
   const spaces = {
     s1: space('s1', 'One', 'n1', 'Alpha', 'first body'),
     s2: space('s2', 'Two', 'n2', 'Beta', 'second body'),
   };
   let resolveEdit = null;
+  let gate = null;
   const ops = [];
   const store = {
     deviceId: () => Promise.resolve('device-1'),
@@ -105,7 +111,21 @@ async function boot() {
         { id: 's1', name: 'One', noteCount: 1 },
         { id: 's2', name: 'Two', noteCount: 1 },
       ]),
-    getSpace: (id) => Promise.resolve(structuredClone(spaces[id])),
+    getSpace: (id) => {
+      if (gate && gate.id === id) {
+        if (gate.skip > 0) {
+          gate.skip -= 1;
+        } else {
+          const held = gate;
+          gate = null;
+          return new Promise((resolve) => {
+            held.resolve = () =>
+              resolve(structuredClone(spaces[id]));
+          });
+        }
+      }
+      return Promise.resolve(structuredClone(spaces[id]));
+    },
     localEdit: (op) => {
       ops.push(op);
       return new Promise((resolve) => {
@@ -136,11 +156,28 @@ async function boot() {
       createOp: ({ spaceId, type, payload }) => ({ spaceId, type, payload }),
     },
     TrellisStorage: { openStore: () => Promise.resolve(store) },
-    TrellisSync: {},
-    TrellisAuthUi: {},
-    TrellisBackend: {
-      loadConfig: () => Promise.resolve({ mode: 'local' }),
-    },
+    TrellisSync: live
+      ? { createSyncClient: () => ({
+          syncSpace: () => Promise.resolve({ pushed: 0, pulled: 0 }),
+        }) }
+      : {},
+    TrellisAuthUi: live ? { mountAuthShell: () => {} } : {},
+    TrellisBackend: live
+      ? {
+          loadConfig: () =>
+            Promise.resolve({ mode: 'live', config: {} }),
+          createCognitoAuth: () => ({
+            currentUser: () =>
+              Promise.resolve({ email: 'user@example.com' }),
+          }),
+          createAppSyncTransport: () => ({
+            ensureSpace: () => Promise.resolve(),
+            listRemoteSpaces: () => Promise.resolve([]),
+          }),
+        }
+      : {
+          loadConfig: () => Promise.resolve({ mode: 'local' }),
+        },
     addEventListener: () => {},
     removeEventListener: () => {},
     setInterval: () => 0,
@@ -176,6 +213,12 @@ async function boot() {
     button,
     spaces,
     resolveEdit: (result) => resolveEdit(result),
+    // Hold the (skip+1)-th getSpace(id) read until resolve() is
+    // called on the returned gate, modelling a slow async read.
+    holdGetSpace: (id, skip) => {
+      gate = { id, skip: skip || 0, resolve: null };
+      return gate;
+    },
   };
 }
 
@@ -331,6 +374,47 @@ async function main() {
       assert.strictEqual(app.ops[1].payload.kind, 'branch');
       assert.strictEqual(app.ops[1].payload.fromId, 'n1');
       assert.strictEqual(app.ops[1].payload.toId, 'note-new');
+    }
+  );
+
+  await check(
+    'app: syncOne reload resolving after a space switch keeps new space',
+    async () => {
+      const app = await boot({ live: true });
+      assert.strictEqual(app.byId['space-name'].value, 'One');
+
+      // An edit triggers syncOne('s1') once signed in. Hold its
+      // post-sync reload read (the second getSpace('s1') in
+      // syncOne: initial read passes, reload is held).
+      const gate = app.holdGetSpace('s1', 1);
+      const title = app.field('n1', 'title');
+      title.value = 'Alpha edited';
+      title.fire('change');
+      const saved = structuredClone(app.spaces.s1);
+      saved.notes.n1.title = 'Alpha edited';
+      app.resolveEdit({ applied: true, space: saved });
+      await flush();
+      assert.strictEqual(
+        typeof gate.resolve,
+        'function',
+        'post-sync reload read is pending'
+      );
+
+      // Selection of space Two completes while the reload of
+      // space One is still pending.
+      const buttons = app.byId.spaces.children.map((li) => li.children[0]);
+      buttons[1].fire('click');
+      await flush();
+      assert.strictEqual(app.byId['space-name'].value, 'Two');
+      assert.strictEqual(app.field('n2', 'title').value, 'Beta');
+
+      // The stale reload must not install/render space One
+      // under the Two selection.
+      gate.resolve();
+      await flush();
+      assert.strictEqual(app.byId['space-name'].value, 'Two');
+      assert.strictEqual(app.field('n2', 'title').value, 'Beta');
+      assert.strictEqual(app.field('n1', 'title'), undefined);
     }
   );
 

@@ -420,3 +420,14 @@ this command is the check of record and PRs quote its output.
   send the edge to the new space. Regression checks in
   `tests/app.test.cjs` (5 checks; blur-persist and branch
   space-capture fail on the pre-fix shell).
+- 2026-12-26 (board #704, Codex P2 on PR #7 head `20aaac3`):
+  `syncOne` in `public/js/app.js` re-checks
+  `spaceId === currentSpaceId` (and non-null space) inside its
+  post-sync `store.getSpace` callback before assigning
+  `currentSpace`/rendering; previously the check ran only
+  before the async read, so a space switch completing while
+  the reload was pending installed/rendered the stale space
+  under the new selection. Regression check in
+  `tests/app.test.cjs` (6 checks; the syncOne stale-reload
+  check fails on the pre-fix shell). The #700/#702 fixes are
+  unchanged.
