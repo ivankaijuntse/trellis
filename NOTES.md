@@ -233,7 +233,14 @@ The entry page (`public/index.html`) is the app shell
 (`public/js/app.js` + `public/css/app.css`): spaces rail, note
 cards with branch links, every edit an op through storage
 `localEdit`. Script order: model → oplog → storage → sync →
-auth-ui → backend → app.
+auth-ui → backend → app. Edit/render races: a completed edit
+installs/renders its result only if the op's captured
+`spaceId` is still the selected space (switching spaces
+mid-save never renders the old space under the new
+selection), and `renderSpace` captures a focused note
+field's uncommitted draft, focus and selection before
+replacing the cards and restores them on the replacement
+field (note fields carry `data-note-id`/`data-field`).
 
 `public/js/backend.js` is the live wiring, no build step/packages:
 
@@ -368,3 +375,13 @@ this command is the check of record and PRs quote its output.
   sync pull does not re-render over it. Regression checks in
   `tests/backend-client.test.cjs` (delayed refresh + sign-out;
   ensureSpace/rename pins).
+- 2026-12-26 (board #700, Codex P2s on PR #7 head `460cf5f`):
+  `edit()` in `public/js/app.js` compares the op's captured
+  `spaceId` with the selected space before installing the
+  result (was tautological when `spaceId` was omitted, so a
+  mid-save space switch rendered the old space), and
+  `renderSpace` preserves a focused note field's draft,
+  focus and selection across the card replacement a
+  completed edit triggers. Behaviour pinned by the new
+  fake-DOM suite `tests/app.test.cjs` (2 checks, fails on
+  the pre-fix shell).
