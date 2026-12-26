@@ -521,6 +521,21 @@ async function main() {
     assert.match(app, /createSyncClient/);
     assert.match(app, /listRemoteSpaces/);
     assert.match(app, /localEdit/);
+    // Remote-space discovery runs on every sync, not only at
+    // sign-in: syncAllSpaces (the 30s poll + Sync now path)
+    // discovers/materialises before enumerating local spaces,
+    // so a second device's new space appears without reload.
+    const syncAll = app.slice(
+      app.indexOf('function syncAllSpaces()'),
+      app.indexOf('function startSync(')
+    );
+    assert.ok(
+      syncAll.indexOf('discoverRemoteSpaces()') >= 0 &&
+        syncAll.indexOf('discoverRemoteSpaces()') <
+          syncAll.indexOf('store.listSpaces()'),
+      'syncAllSpaces discovers remote spaces before local sync'
+    );
+    assert.match(app, /function discoverRemoteSpaces\(\) \{[^}]*listRemoteSpaces/);
     // The real outputs file is deploy-placed, never committed.
     assert.ok(
       !fs.existsSync(path.join(root, 'public/amplify_outputs.json')),
