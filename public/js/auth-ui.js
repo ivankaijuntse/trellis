@@ -146,15 +146,18 @@
       return work(settle).catch(function (err) {
         var patch = errorPatch && errorPatch(err);
         if (patch) return settle(patch);
+        // A confirmed-but-not-signed-in account lands back on
+        // the sign-in form, not the confirm form: both the mode
+        // and the state must leave 'confirm' (board #673).
+        var confirmed = err && err.code === 'CONFIRMED_SIGN_IN';
         return settle({
-          state: before === 'confirm' ? 'confirm' : 'signed-out',
+          state: confirmed
+            ? 'signed-out'
+            : before === 'confirm'
+              ? 'confirm'
+              : 'signed-out',
           error: friendlyError(err),
-          // A confirmed-but-not-signed-in account lands back on
-          // the sign-in form, not the confirm form.
-          mode:
-            err && err.code === 'CONFIRMED_SIGN_IN'
-              ? 'sign-in'
-              : snapshot.mode,
+          mode: confirmed ? 'sign-in' : snapshot.mode,
         });
       });
     }
