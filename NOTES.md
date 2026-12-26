@@ -18,7 +18,8 @@ rewrite history.
 | Lane | Owns | Notes |
 | --- | --- | --- |
 | 0/A model+storage | `NOTES.md` contracts, `tests/` harness, `public/js/model.js`, `public/js/storage.js`, `public/js/oplog.js` | This lane. Codec/share formats join lane A later. |
-| UI | `public/index.html`, `public/css/`, `public/js/app.js`, `public/js/canvas.js` | Consumes lane 0/A APIs via an adapter; script order model → oplog → storage → canvas → app. |
+| UI | `public/index.html`, `public/css/`, `public/js/app.js`, `public/js/canvas.js` | App shell (board #670); consumes lane 0/A APIs; script order model → oplog → storage → sync → auth-ui → backend → app. |
+| Backend client | `public/js/backend.js`, `tests/backend-client.*` | Runtime `amplify_outputs.json` config, Cognito SRP auth adapter, AppSync appendOps/opsSince transport (board #670). |
 | H sync client | `public/js/sync.js`, `public/js/auth-ui.js`, `tests/sync.*` | Transport only: reads outbox, acks, hands pulled ops to `applyRemote`. Never writes spaces directly. |
 | G backend | `amplify/**` | Starts only after the owner confirms the Amplify generation; no deploy/AWS work by builders. |
 | I gardens | `public/js/gardens.js`, search UI, `tests/gardens.*` | Publish is a copy into public tables, never a view into private data. |
@@ -219,16 +220,53 @@ transactions, rolls back on abort and rejects requests on inactive
 transactions, but browser quota/durability behaviour is still not
 covered headlessly and needs an owner playtest in a real browser.
 
-## Auth table (placeholder until backend lane G)
+## Auth and live-backend wiring (board #670)
 
-Signed-out is a fully local app; sign-in is opt-in sync. When the
-backend lands, the rules are: private spaces are owner/member only,
-reached through role-checked server operations (never direct table
-access); public gardens are guest-readable copies in separate public
-tables containing only public-safe fields; admin actions need an
-admin group; no API-key mode in the client bundle. Email sign-in
-only, no SMS. Exact backend generation is an owner decision still
-pending — nothing in lane 0/A depends on it.
+Signed-out is a fully local app; sign-in is opt-in sync. Private
+spaces are owner/member only, reached through role-checked server
+operations (never direct table access); public gardens are
+guest-readable copies in separate public tables containing only
+public-safe fields; admin actions need an admin group; no API-key
+mode in the client bundle. Email sign-in only, no SMS.
+
+The entry page (`public/index.html`) is the app shell
+(`public/js/app.js` + `public/css/app.css`): spaces rail, note
+cards with branch links, every edit an op through storage
+`localEdit`. Script order: model → oplog → storage → sync →
+auth-ui → backend → app.
+
+`public/js/backend.js` is the live wiring, no build step/packages:
+
+- Runtime config: fetches `./amplify_outputs.json` (beside
+  index.html, i.e. `public/amplify_outputs.json` in the repo
+  layout). The real file is deploy-generated, placed there at
+  deploy time, and gitignored (`public/.gitignore`) — never commit
+  real or invented outputs. Missing/malformed config is a labelled
+  local-only mode, never fake-live; edits queue in the outbox.
+- Auth adapter for auth-ui: Cognito JSON API directly. Sign-in is
+  `USER_SRP_AUTH` (the flow the Gen 2 default app client enables;
+  `USER_PASSWORD_AUTH` is not enabled on it), sessions persist in
+  localStorage (`trellis.auth.v1`) and refresh via
+  `REFRESH_TOKEN_AUTH`. The AppSync Authorization header is the
+  Cognito ID token.
+- Transport for sync.js: AppSync GraphQL `appendOps`/`opsSince`.
+  Ops travel as AWSJSON strings, stripped to the contract envelope
+  (no `seq`, no outbox `queuedAt`, `actorId: null` for the server
+  to stamp); `opsSince` parses AWSJSON-string ops back. Plus
+  `ensureSpace` (creates the owner-checked `Space` row with the
+  local space id before ops are accepted; already-exists is
+  success) and `listRemoteSpaces` (owner spaces, paginated) so a
+  second device discovers and materialises gardens, then converges
+  by cursor pull. No subscription in P1: the shell polls sync
+  every 30s while signed in.
+- Deploy handoff: place the generated `amplify_outputs.json` at
+  `public/amplify_outputs.json` in the uploaded `public/` tree
+  (or generate it there in the hosting build), redeploy the
+  frontend, then verify sign-in, a note edit syncing, and
+  two-device convergence. Until that redeploy, live sign-in/sync
+  are unverified; `tests/backend-client.test.cjs` covers the
+  wiring against a schema-shaped fixture and a mock Cognito whose
+  SRP verifier checks the client claim server-side.
 
 ## Tests
 
@@ -287,3 +325,20 @@ this command is the check of record and PRs quote its output.
   anchor) rather than silently deduping. Regression check in
   `tests/backend.test.cjs`. PR #5 branch also updated onto main
   `9b48acb` (PR #3/#4 merged) via merge, no force-push.
+- 2026-12-26 (board #670): frontend wired to the live Gen 2
+  backend and the pocket-garden entry replaced by the app shell
+  (`public/index.html`, `public/css/app.css`, `public/js/app.js`:
+  spaces rail, note cards, branch/delete/drag, rename; edits are
+  ops via `localEdit`). `public/js/backend.js`: runtime
+  `./amplify_outputs.json` config with labelled local-only
+  fallback (real file deploy-placed at `public/amplify_outputs.json`,
+  gitignored, never committed), Cognito `USER_SRP_AUTH` auth
+  adapter + refresh, AppSync `appendOps`/`opsSince` transport
+  (AWSJSON-string ops, envelope-stripped) with `ensureSpace` /
+  `listRemoteSpaces` for second-device discovery. auth-ui routes
+  unconfirmed sign-in to the confirm form and
+  confirmed-without-session back to sign-in. Tests:
+  `tests/backend-client.test.cjs` (fixture config, mock Cognito
+  SRP server-side verification, transport wire shapes, entry
+  shell). Live sign-in/sync unverified until owner/Codex places
+  the real outputs file and redeploys the frontend.
