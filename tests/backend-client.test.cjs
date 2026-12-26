@@ -303,6 +303,48 @@ async function main() {
     assert.ok(!storage.map.has(Backend.SESSION_KEY));
   });
 
+  await check('auth: late refresh cannot restore a signed-out session', async () => {
+    const storage = memoryStorage();
+    storage.setItem(Backend.SESSION_KEY, JSON.stringify({
+      email: 'gardener@example.com',
+      idToken: 'expired-id-token',
+      accessToken: 'fixture-access-token',
+      refreshToken: 'fixture-refresh-token',
+      expiresAt: 0,
+    }));
+    let resolveRefresh;
+    const fetch = (url, init) => {
+      const action = init.headers['X-Amz-Target'].split('.').pop();
+      const body = JSON.parse(init.body);
+      if (action === 'InitiateAuth' && body.AuthFlow === 'REFRESH_TOKEN_AUTH') {
+        return new Promise((resolve) => { resolveRefresh = resolve; });
+      }
+      if (action === 'GlobalSignOut') {
+        return Promise.resolve(jsonResponse(200, {}));
+      }
+      return Promise.resolve(jsonResponse(400, { __type: 'Unknown' }));
+    };
+    const auth = Backend.createCognitoAuth({ config: CONFIG, fetch, storage });
+    const pending = auth.getIdToken();
+    const rejection = assert.rejects(
+      pending, (err) => err.code === 'SIGNED_OUT'
+    );
+    await auth.signOut();
+    resolveRefresh(jsonResponse(200, {
+      AuthenticationResult: {
+        IdToken: 'late-id-token',
+        AccessToken: 'late-access-token',
+        ExpiresIn: 3600,
+      },
+    }));
+    await rejection;
+    assert.ok(
+      !storage.map.has(Backend.SESSION_KEY),
+      'late refresh must not save a session'
+    );
+    assert.strictEqual(await auth.currentUser(), null);
+  });
+
   await check('auth: sign-up, confirm, and coded error mapping', async () => {
     const actions = [];
     let confirmFails = false;
@@ -497,6 +539,39 @@ async function main() {
       assert.strictEqual(err.retryable, true);
       return true;
     });
+  });
+
+  await check('app: ensureSpace errors surface, rename draft survives sync', async () => {
+    const root = path.join(__dirname, '..');
+    const app = fs.readFileSync(path.join(root, 'public/js/app.js'), 'utf8');
+    // ensureSpace rejects before the sync client runs, so its
+    // error must be reported (with pending count) in syncOne,
+    // not swallowed by syncAllSpaces.
+    const syncOne = app.slice(
+      app.indexOf('function syncOne('),
+      app.indexOf('function discoverRemoteSpaces(')
+    );
+    assert.match(syncOne, /ensureSpace\(space\)\.then\(/);
+    assert.match(syncOne, /reportSyncError\(spaceId, err\)/);
+    const report = app.slice(
+      app.indexOf('function reportSyncError('),
+      app.indexOf('function syncOne(')
+    );
+    assert.match(report, /listOutbox\(spaceId\)/);
+    assert.match(report, /Sync error: /);
+    assert.match(report, /queued; edits are safe/);
+    // Space rename saves only on change: a focused space-name
+    // input is a draft renderSpace must not overwrite, and a
+    // sync pull must not re-render over it either.
+    const renderSpace = app.slice(
+      app.indexOf('function renderSpace()'),
+      app.indexOf('function renderNote(')
+    );
+    assert.match(
+      renderSpace,
+      /document\.activeElement !== els\['space-name'\]/
+    );
+    assert.match(syncOne, /active === els\['space-name'\]/);
   });
 
   await check('entry: index is the app shell, scripts in lane order', async () => {
