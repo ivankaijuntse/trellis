@@ -1,0 +1,470 @@
+/*
+ * Trellis app shell (board #670): the entry page is the real app.
+ *
+ * Local-first: spaces/notes live in IndexedDB through lane 0/A
+ * storage, every edit is an op through `localEdit` (optimistic
+ * apply + offline outbox), and rendering is from the stored space.
+ * When deploy-generated `amplify_outputs.json` is present and the
+ * user signs in, the lane H sync client drains the outbox to
+ * AppSync appendOps and pulls by cursor via opsSince; remote
+ * spaces owned by the account are discovered and materialised
+ * locally so a second device converges on the same gardens.
+ * Without the config file the shell says so plainly (local-only
+ * mode) and edits simply stay queued in the outbox.
+ */
+(function () {
+  'use strict';
+
+  var Model = window.TrellisModel;
+  var Oplog = window.TrellisOplog;
+  var Storage = window.TrellisStorage;
+  var Sync = window.TrellisSync;
+  var AuthUi = window.TrellisAuthUi;
+  var Backend = window.TrellisBackend;
+
+  var els = {};
+  ['mode-banner', 'spaces', 'new-space', 'auth', 'sync-status',
+   'sync-now', 'space-name', 'add-note', 'canvas', 'links', 'notes',
+   'empty'].forEach(function (id) {
+    els[id] = document.getElementById(id);
+  });
+
+  var store = null;
+  var deviceId = null;
+  var clock = null;
+  var currentSpaceId = null;
+  var currentSpace = null;
+  var mode = 'local';
+  var auth = null;        // Cognito adapter, live mode only
+  var transport = null;   // AppSync transport, live mode only
+  var syncClient = null;
+  var signedInEmail = null;
+  var syncTimer = null;
+  var startingSync = null;
+
+  function setStatus(text) {
+    els['sync-status'].textContent = text;
+  }
+
+  function el(tag, text) {
+    var node = document.createElement(tag);
+    if (text) node.textContent = text;
+    return node;
+  }
+
+  /* ---------- rendering ---------- */
+
+  function renderSpaces(summaries) {
+    els.spaces.replaceChildren();
+    summaries.forEach(function (summary) {
+      var item = el('li');
+      var button = el(
+        'button',
+        summary.name + ' (' + summary.noteCount + ')'
+      );
+      button.type = 'button';
+      if (summary.id === currentSpaceId) {
+        button.setAttribute('aria-current', 'true');
+      }
+      button.addEventListener('click', function () {
+        selectSpace(summary.id);
+      });
+      item.appendChild(button);
+      els.spaces.appendChild(item);
+    });
+  }
+
+  function refreshSpaces() {
+    return store.listSpaces().then(renderSpaces);
+  }
+
+  function noteCenter(note) {
+    return { x: note.x + 105, y: note.y + 42 };
+  }
+
+  function renderSpace() {
+    if (!currentSpace) return;
+    els['space-name'].value = currentSpace.name;
+    var notes = Object.keys(currentSpace.notes).map(function (id) {
+      return currentSpace.notes[id];
+    });
+    els.empty.hidden = notes.length > 0;
+
+    els.links.replaceChildren();
+    Object.keys(currentSpace.links).forEach(function (id) {
+      var link = currentSpace.links[id];
+      var from = currentSpace.notes[link.fromId];
+      var to = currentSpace.notes[link.toId];
+      if (!from || !to) return;
+      var a = noteCenter(from);
+      var b = noteCenter(to);
+      var line = document.createElementNS(
+        'http://www.w3.org/2000/svg', 'line'
+      );
+      line.setAttribute('x1', a.x);
+      line.setAttribute('y1', a.y);
+      line.setAttribute('x2', b.x);
+      line.setAttribute('y2', b.y);
+      if (link.kind === 'opposition') line.setAttribute('class', 'opposition');
+      els.links.appendChild(line);
+    });
+
+    els.notes.replaceChildren();
+    notes.forEach(function (note) {
+      els.notes.appendChild(renderNote(note));
+    });
+  }
+
+  function renderNote(note) {
+    var card = el('article');
+    card.className = 'note';
+    card.style.left = note.x + 'px';
+    card.style.top = note.y + 'px';
+
+    var drag = el('div', '✿ note');
+    drag.className = 'drag';
+    drag.title = 'Drag to move';
+    card.appendChild(drag);
+    enableDrag(card, drag, note);
+
+    var title = el('input');
+    title.value = note.title;
+    title.placeholder = 'Title';
+    title.setAttribute('aria-label', 'Note title');
+    title.addEventListener('change', function () {
+      edit('note.setTitle', { noteId: note.id, title: title.value });
+    });
+    card.appendChild(title);
+
+    var body = el('textarea');
+    body.value = note.body;
+    body.placeholder = 'Write…';
+    body.setAttribute('aria-label', 'Note body');
+    body.addEventListener('change', function () {
+      edit('note.setBody', { noteId: note.id, body: body.value });
+    });
+    card.appendChild(body);
+
+    var row = el('div');
+    row.className = 'row';
+    var branch = el('button', 'Branch');
+    branch.type = 'button';
+    branch.addEventListener('click', function () {
+      var childId = Model.newId('note');
+      edit('note.create', {
+        noteId: childId, title: '', body: '',
+        x: note.x + 250, y: note.y + 90,
+      }).then(function () {
+        return edit('edge.add', {
+          kind: 'branch', fromId: note.id, toId: childId,
+        });
+      });
+    });
+    var remove = el('button', 'Delete');
+    remove.type = 'button';
+    remove.addEventListener('click', function () {
+      edit('note.delete', { noteId: note.id });
+    });
+    row.appendChild(branch);
+    row.appendChild(remove);
+    card.appendChild(row);
+    return card;
+  }
+
+  function enableDrag(card, handle, note) {
+    handle.addEventListener('pointerdown', function (event) {
+      event.preventDefault();
+      var startX = event.clientX - note.x;
+      var startY = event.clientY - note.y;
+      var moved = null;
+      function onMove(moveEvent) {
+        moved = {
+          x: Math.max(0, Math.round(moveEvent.clientX - startX)),
+          y: Math.max(0, Math.round(moveEvent.clientY - startY)),
+        };
+        card.style.left = moved.x + 'px';
+        card.style.top = moved.y + 'px';
+      }
+      function onUp() {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        if (moved && (moved.x !== note.x || moved.y !== note.y)) {
+          edit('note.move', { noteId: note.id, x: moved.x, y: moved.y });
+        }
+      }
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+    });
+  }
+
+  /* ---------- edits ---------- */
+
+  // Every edit is an op: optimistic local apply + outbox queue in
+  // one storage transaction, then a sync push when signed in. A
+  // locally rejected op never enters the log; say so instead of
+  // silently dropping it.
+  function edit(type, payload, spaceId) {
+    var op = Oplog.createOp({
+      spaceId: spaceId || currentSpaceId,
+      deviceId: deviceId,
+      clock: clock,
+      type: type,
+      payload: payload,
+    });
+    return store.localEdit(op).then(function (result) {
+      if (!result.applied) {
+        setStatus('Edit not applied (' + result.reason + ').');
+        return result;
+      }
+      if ((spaceId || currentSpaceId) === currentSpaceId) {
+        currentSpace = result.space;
+        renderSpace();
+      }
+      refreshSpaces();
+      if (signedInEmail && syncClient) {
+        syncOne(op.spaceId).catch(function () { /* status shows it */ });
+      } else if (mode === 'live') {
+        setStatus('Saved on this device; sign in to sync.');
+      }
+      return result;
+    });
+  }
+
+  function selectSpace(spaceId) {
+    return store.getSpace(spaceId).then(function (space) {
+      if (!space) return;
+      currentSpaceId = spaceId;
+      currentSpace = space;
+      renderSpace();
+      return refreshSpaces();
+    });
+  }
+
+  function createSpace(name) {
+    var space = Model.createSpace({ name: name || 'Untitled space' });
+    return store.putSpace(space).then(function () {
+      var noteId = Model.newId('note');
+      return edit(
+        'note.create',
+        { noteId: noteId, title: 'First note', body: '', x: 40, y: 40 },
+        space.id
+      ).then(function () {
+        return edit('space.setRoot', { rootId: noteId }, space.id);
+      });
+    }).then(function () {
+      return selectSpace(space.id);
+    });
+  }
+
+  /* ---------- sync ---------- */
+
+  function onSyncStatus(status) {
+    if (!signedInEmail) return;
+    if (status.state === 'syncing') {
+      setStatus('Syncing…');
+    } else if (status.state === 'offline') {
+      setStatus(
+        'Offline; ' + status.pending + ' edit(s) queued in the outbox.'
+      );
+    } else if (status.state === 'error') {
+      setStatus(
+        'Sync error: ' + (status.lastError || 'unknown') +
+        ' (' + status.pending + ' queued; edits are safe on this device.)'
+      );
+    } else {
+      setStatus(
+        'Synced as ' + signedInEmail + '; ' + status.pending + ' queued.'
+      );
+    }
+  }
+
+  // Ensure the owner-checked Space row exists, then push/pull.
+  // The sync client coalesces concurrent runs per space.
+  function syncOne(spaceId) {
+    return store.getSpace(spaceId).then(function (space) {
+      if (!space) return null;
+      return transport.ensureSpace(space).then(function () {
+        return syncClient.syncSpace(spaceId);
+      });
+    }).then(function (summary) {
+      if (spaceId === currentSpaceId) {
+        return store.getSpace(spaceId).then(function (space) {
+          currentSpace = space;
+          // Do not clobber a note being typed in when a pull
+          // lands; the next render picks the remote state up.
+          var active = document.activeElement;
+          var editing =
+            active &&
+            els.notes.contains(active) &&
+            (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA');
+          if (!editing) renderSpace();
+        });
+      }
+      return summary;
+    }).then(refreshSpaces);
+  }
+
+  function syncAllSpaces() {
+    return store.listSpaces().then(function (summaries) {
+      return summaries.reduce(function (chain, summary) {
+        return chain.then(function () {
+          return syncOne(summary.id).catch(function () {
+            /* per-space status already reported */
+          });
+        });
+      }, Promise.resolve());
+    });
+  }
+
+  // Sign-in path: discover spaces this account owns on the server
+  // (second-device convergence), materialise any we do not have
+  // locally, then push/pull every space. Local spaces created
+  // signed-out keep their queued outbox ops and push now.
+  function startSync(email) {
+    signedInEmail = email;
+    els['sync-now'].hidden = false;
+    if (startingSync) return startingSync;
+    setStatus('Signed in as ' + email + '; syncing…');
+    startingSync = transport.listRemoteSpaces()
+      .then(function (remoteSpaces) {
+        return store.listSpaces().then(function (local) {
+          var known = {};
+          local.forEach(function (s) { known[s.id] = true; });
+          return remoteSpaces.reduce(function (chain, remote) {
+            if (known[remote.id]) return chain;
+            return chain.then(function () {
+              return store.putSpace(Model.createSpace({
+                id: remote.id,
+                name: remote.name || 'Untitled space',
+                rootId: remote.rootId || null,
+                theme: remote.theme || null,
+                autoTidy: !!remote.autoTidy,
+              }));
+            });
+          }, Promise.resolve());
+        });
+      })
+      .then(syncAllSpaces)
+      .then(function () {
+        if (!currentSpaceId) {
+          return store.listSpaces().then(function (summaries) {
+            if (summaries.length) return selectSpace(summaries[0].id);
+          });
+        }
+        return selectSpace(currentSpaceId);
+      })
+      .catch(function (err) {
+        setStatus(
+          'Sync could not start: ' + err.message +
+          ' Edits stay queued on this device.'
+        );
+      })
+      .then(function () {
+        startingSync = null;
+        if (!syncTimer) {
+          // Cursor pull is the correctness path (no subscription
+          // in P1); poll while signed in.
+          syncTimer = window.setInterval(function () {
+            if (signedInEmail) syncAllSpaces();
+          }, 30000);
+        }
+      });
+    return startingSync;
+  }
+
+  function stopSync() {
+    signedInEmail = null;
+    els['sync-now'].hidden = true;
+    if (syncTimer) {
+      window.clearInterval(syncTimer);
+      syncTimer = null;
+    }
+    setStatus('Signed out. Trellis keeps working locally; edits queue.');
+  }
+
+  /* ---------- boot ---------- */
+
+  els['new-space'].addEventListener('click', function () {
+    createSpace('Untitled space');
+  });
+  els['add-note'].addEventListener('click', function () {
+    if (!currentSpace) return;
+    var count = Object.keys(currentSpace.notes).length;
+    edit('note.create', {
+      noteId: Model.newId('note'),
+      title: '',
+      body: '',
+      x: 40 + (count % 3) * 250,
+      y: 40 + Math.floor(count / 3) * 190,
+    });
+  });
+  els['space-name'].addEventListener('change', function () {
+    var name = els['space-name'].value.trim();
+    if (name && currentSpace && name !== currentSpace.name) {
+      edit('space.rename', { name: name });
+    }
+  });
+  els['sync-now'].addEventListener('click', function () {
+    if (signedInEmail) syncAllSpaces();
+  });
+
+  Backend.loadConfig().then(function (loaded) {
+    mode = loaded.mode;
+    if (mode === 'live') {
+      els['mode-banner'].textContent =
+        'Live backend configured · sign in to sync';
+      els['mode-banner'].className = 'live';
+      auth = Backend.createCognitoAuth({ config: loaded.config });
+      transport = Backend.createAppSyncTransport({
+        config: loaded.config,
+        auth: auth,
+      });
+    } else {
+      els['mode-banner'].textContent =
+        'Local only · no backend config deployed';
+    }
+    return Storage.openStore();
+  }).then(function (opened) {
+    store = opened;
+    return store.deviceId();
+  }).then(function (id) {
+    deviceId = id;
+    clock = Oplog.createClock(deviceId);
+    if (mode === 'live') {
+      syncClient = Sync.createSyncClient({
+        store: store,
+        transport: transport,
+        onStatus: onSyncStatus,
+      });
+      AuthUi.mountAuthShell(els.auth, {
+        auth: auth,
+        onSignedIn: startSync,
+        onSignedOut: stopSync,
+      });
+    } else {
+      els.auth.appendChild(el(
+        'p',
+        'Sync is not configured on this deployment ' +
+        '(amplify_outputs.json is not present), so this garden ' +
+        'lives on this device only. Edits still queue in the ' +
+        'offline outbox for when sync is deployed.'
+      ));
+      setStatus('Local-only mode.');
+    }
+    return store.listSpaces();
+  }).then(function (summaries) {
+    if (!summaries.length) return createSpace('My garden');
+    return selectSpace(summaries[0].id);
+  }).then(function () {
+    if (mode === 'live' && auth) {
+      // Restored session: start syncing without a form round trip.
+      return auth.currentUser().then(function (user) {
+        if (user && user.email) return startSync(user.email);
+        setStatus('Signed out. Edits queue on this device until sign-in.');
+      });
+    }
+  }).catch(function (err) {
+    els['mode-banner'].textContent = 'Could not start';
+    setStatus('Trellis could not start: ' + err.message);
+  });
+})();
