@@ -527,6 +527,59 @@ async function main() {
   });
 
 
+  await check('auth races 2: stale signOut/restore never clobber newer state (#652)', async () => {
+    // Probe 1: slow signOut, then signIn resolves signed-in, then
+    // the stale signOut resolves and must not emit signed-out.
+    let resolveSignOut;
+    const c = Auth.createAuthController({
+      auth: {
+        currentUser: () => Promise.resolve({ email: 'a@b.co' }),
+        signIn: (email) => Promise.resolve({ email }),
+        signUp: (email) => Promise.resolve({ email }),
+        confirmSignUp: (email) => Promise.resolve({ email }),
+        signOut: () =>
+          new Promise((resolve) => {
+            resolveSignOut = resolve;
+          }),
+      },
+    });
+    await c.restore();
+    assert.strictEqual(c.getState().state, 'signed-in');
+    const signingOut = c.signOut();
+    await c.signIn('a@b.co', 'long-enough');
+    assert.strictEqual(c.getState().state, 'signed-in');
+    resolveSignOut();
+    const settled = await signingOut;
+    assert.strictEqual(settled.state, 'signed-in');
+    assert.strictEqual(c.getState().state, 'signed-in');
+
+    // Probe 2: two concurrent restore() calls; the newer resolves
+    // signed-in, the stale one resolves null and must not emit.
+    const resolvers = [];
+    const c2 = Auth.createAuthController({
+      auth: {
+        currentUser: () =>
+          new Promise((resolve) => {
+            resolvers.push(resolve);
+          }),
+        signIn: (email) => Promise.resolve({ email }),
+        signUp: (email) => Promise.resolve({ email }),
+        confirmSignUp: (email) => Promise.resolve({ email }),
+        signOut: () => Promise.resolve(),
+      },
+    });
+    const staleRestore = c2.restore();
+    const freshRestore = c2.restore();
+    resolvers[1]({ email: 'a@b.co' });
+    await freshRestore;
+    assert.strictEqual(c2.getState().state, 'signed-in');
+    resolvers[0](null);
+    await staleRestore;
+    assert.strictEqual(c2.getState().state, 'signed-in');
+    assert.strictEqual(c2.getState().email, 'a@b.co');
+  });
+
+
   console.log('\nsync: ' + checks + ' checks passed');
 }
 

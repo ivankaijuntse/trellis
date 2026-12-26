@@ -158,6 +158,10 @@
       restore: function () {
         var blocked = guarded();
         if (blocked) return blocked;
+        // Bump like every other operation: a second restore (or a
+        // signIn) supersedes this one, whose stale resolution must
+        // never emit (board #652).
+        generation += 1;
         var gen = generation;
         return auth
           .currentUser()
@@ -228,12 +232,18 @@
         });
       },
       signOut: function () {
+        // Bump first so any in-flight signIn/restore resolution is
+        // stale, then capture: if a newer operation (e.g. signIn)
+        // starts while signOut is pending, this signOut's own
+        // resolution is stale and must not clobber it (#652).
         generation += 1;
+        var gen = generation;
         busy = false;
         return auth
           .signOut()
           .catch(function () {})
           .then(function () {
+            if (gen !== generation) return Object.assign({}, snapshot);
             // Local data is untouched by sign-out; sync simply stops.
             return emit({ state: 'signed-out', email: null, error: null });
           });
