@@ -10,13 +10,15 @@ What this defines:
 
 - `auth/` — Cognito user pool, email sign-in + verification, no SMS,
   no social providers, `Admins` group placeholder for P2 takedown.
-- `data/` — AppSync GraphQL + DynamoDB on-demand. Models `Space`
-  (owner-authorized; `Space.owner` holds the Cognito **sub**, as
-  does `SpaceMember.userId`), `SpaceMember`, `Op` (key
-  `spaceId+seq`), `OpDedupe` (strongly-consistent dedupe anchors
-  keyed `spaceId+opId`, written transactionally with the counter),
-  `SpaceCounter` (sole source of `headSeq`). Op/dedupe/member/
-  counter tables grant **no client access**; private spaces are
+- `data/` — AppSync GraphQL + DynamoDB on-demand. `Space` is the
+  only GraphQL model (owner-authorized via
+  `allow.owner().identityClaim('sub')`; `Space.owner` holds the
+  Cognito **sub**, as does `SpaceMember.userId`). `SpaceMember`,
+  `Op` (key `spaceId+seq`), `OpDedupe` (strongly-consistent
+  dedupe anchors keyed `spaceId+opId`, written transactionally
+  with the counter), and `SpaceCounter` (sole source of
+  `headSeq`) are raw internal DynamoDB tables defined in
+  `backend.ts`, with **no GraphQL surface at all**; private spaces are
   reached only through the role-checked `appendOps` mutation and
   `opsSince` query (opsSince is read-only at IAM level too). No
   guest access, no API-key mode, and **no subscription**: a
@@ -48,27 +50,37 @@ on-demand bills from the first request but at cents scale).
 Prerequisites: AWS profile for the intended account with region
 **us-east-2** (matches the current preview), Node 20+.
 
-1. Install backend tooling (adds `package.json` devDependencies;
-   agents left this to the deploy step so versions are current):
+1. Install the exact-pinned tooling from the committed lockfile
+   (board #669/#681; do not install unpinned latest — TypeScript 7
+   breaks `@aws-amplify/data-schema` conditional types, so
+   identifiers and handler arguments stop typechecking):
 
    ```sh
-   npm install --save-dev @aws-amplify/backend @aws-amplify/backend-cli typescript @types/node
-   npm install aws-amplify
+   npm ci
    ```
 
-2. Typecheck / synth before creating anything:
+2. Typecheck, synth, and backend tests before creating anything.
+   Synth is local only (`amplify/synth.ts`, dummy account/region
+   context, no AWS credentials, no deploy) and writes `cdk.out/`:
 
    ```sh
-   npx tsc --noEmit -p amplify/tsconfig.json
+   npm run typecheck
+   npm run synth
+   npm run test:backend
    ```
 
-   Known unverified points for the skill agent to confirm at synth
-   time (this code was written without deploying):
-   `allow.resource(...).to([...])` scoping on Lambda-only models,
-   composite identifiers, and table env-var wiring in `backend.ts`
-   (functions are in the `data` resource group to avoid circular
-   stack dependencies). Fix forward in a follow-up PR if synth
-   disagrees; do not hand-edit generated resources in the console.
+   Architecture notes for the skill agent: the internal tables
+   are raw DynamoDB tables from `backend.ts` (no GraphQL models,
+   no deny-all rules, no `allow.resource(...)` — that API does
+   not exist at model level in `@aws-amplify/backend` 1.25 and a
+   schema-level grant would hand the Lambdas GraphQL access to
+   every model); the Lambdas reach them directly under the IAM
+   grants in `backend.ts` (opsSince read-only), with table names
+   wired via env vars (functions are in the `data` resource
+   group to avoid circular stack dependencies). `Space` stays
+   owner-only via `identityClaim('sub')`; no guest/API-key mode.
+   Fix forward in a follow-up PR if synth disagrees; do not
+   hand-edit generated resources in the console.
 
 3. Sandbox first (one sandbox max, it is a full second copy of
    every table/pool):

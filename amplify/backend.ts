@@ -12,7 +12,7 @@ import { opsSince } from './functions/opsSince/resource';
  * deploying AWS profile, see amplify/README.md). Agents do not
  * deploy this; the owner deploys via their skill agent.
  */
-const backend = defineBackend({
+export const backend = defineBackend({
   auth,
   data,
   appendOps,
