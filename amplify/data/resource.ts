@@ -37,76 +37,7 @@ const schema = a
         autoTidy: a.boolean(),
       })
       .authorization((allow) => [
-        allow.owner(),
-        allow.resource(appendOps).to(['read']),
-        allow.resource(opsSince).to(['read']),
-      ]),
-
-    // Membership rows are Lambda-mediated only (invites are P3);
-    // clients cannot list or forge them.
-    SpaceMember: a
-      .model({
-        spaceId: a.id().required(),
-        userId: a.string().required(),
-        role: a.enum(['owner', 'editor', 'viewer']),
-        displayName: a.string(),
-        color: a.string(),
-      })
-      .identifier(['spaceId', 'userId'])
-      .authorization((allow) => [
-        allow.resource(appendOps).to(['read']),
-        allow.resource(opsSince).to(['read']),
-      ]),
-
-    // The sequenced op log. Key spaceId+seq gives ordered cursor
-    // pages natively. Dedupe lives in OpDedupe anchors, not a GSI:
-    // GSI reads are eventually consistent and cannot anchor
-    // exactly-once seq assignment.
-    Op: a
-      .model({
-        spaceId: a.id().required(),
-        seq: a.integer().required(),
-        opId: a.string().required(),
-        actorId: a.string(),
-        deviceId: a.string().required(),
-        type: a.string().required(),
-        payloadJson: a.string().required(),
-        hlcJson: a.string().required(),
-        clientTs: a.float(),
-        v: a.integer(),
-      })
-      .identifier(['spaceId', 'seq'])
-      .authorization((allow) => [
-        allow.resource(appendOps).to(['read', 'create']),
-        allow.resource(opsSince).to(['read']),
-      ]),
-
-    // Strongly-consistent dedupe anchor per accepted op, written
-    // transactionally with the counter increment.
-    OpDedupe: a
-      .model({
-        spaceId: a.id().required(),
-        opId: a.string().required(),
-        seq: a.integer().required(),
-        opHash: a.string().required(),
-        actorId: a.string(),
-      })
-      .identifier(['spaceId', 'opId'])
-      .authorization((allow) => [
-        allow.resource(appendOps).to(['read', 'create']),
-      ]),
-
-    // Per-space seq allocator, updated in the same transaction as
-    // the op puts it numbers.
-    SpaceCounter: a
-      .model({
-        spaceId: a.id().required(),
-        nextSeq: a.integer().required(),
-      })
-      .identifier(['spaceId'])
-      .authorization((allow) => [
-        allow.resource(appendOps).to(['read', 'create', 'update']),
-        allow.resource(opsSince).to(['read']),
+        allow.owner().identityClaim('sub'),
       ]),
 
     AppendResult: a.customType({

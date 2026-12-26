@@ -1,0 +1,6 @@
+node_modules/
+.env*
+amplify_outputs.json
+.amplify/
+.aws/
+cdk.out/
