@@ -1,15 +1,15 @@
 import { QueryCommand } from '@aws-sdk/lib-dynamodb';
 import type { Schema } from '../../data/resource';
 // @ts-expect-error plain-JS shared core, bundled by Amplify/esbuild
-import { clampCursor, clampLimit, roleFor, canRead, requireRole } from '../shared/ops-core.mjs';
+import { clampCursor, clampLimit, roleFor, canRead, requireRole, codedError } from '../shared/ops-core.mjs';
 // @ts-expect-error plain-JS shared helpers, bundled by Amplify/esbuild
-import { doc, tables, callerId, getSpace, listMembers, getHeadSeq, opToEnvelope } from '../shared/dynamo.mjs';
+import { doc, tables, callerId, getSpace, getMember, getHeadSeq, opToEnvelope } from '../shared/dynamo.mjs';
 
 /*
  * opsSince(spaceId, cursorSeq, limit) — board #617/#628.
  * The correctness path for sync: ascending seq page after the
- * client's cursor, limit clamped to 200. The onOp subscription is
- * only a hint to call this sooner.
+ * client's cursor, limit clamped to 200. No subscription in P1
+ * (membership cannot be checked there); pull is the only path.
  */
 export const handler: Schema['opsSince']['functionHandler'] = async (event) => {
   const spaceId = event.arguments.spaceId;
@@ -17,12 +17,21 @@ export const handler: Schema['opsSince']['functionHandler'] = async (event) => {
   const limit = clampLimit(event.arguments.limit ?? undefined);
 
   const userId = callerId(event);
-  const [space, members, headSeq] = await Promise.all([
+  const [space, member, headSeq] = await Promise.all([
     getSpace(spaceId),
-    listMembers(spaceId),
+    getMember(spaceId, userId),
     getHeadSeq(spaceId),
   ]);
-  requireRole(roleFor({ space, members, userId }), canRead, 'read');
+  requireRole(roleFor({ space, member, userId }), canRead, 'read');
+  if (cursor > headSeq) {
+    // Client cursor is ahead of the server log (wrong space, reset
+    // backend, or corruption): signal explicitly instead of
+    // returning an empty page that looks like "caught up".
+    throw codedError(
+      'CURSOR_AHEAD',
+      'cursor ' + cursor + ' is ahead of headSeq ' + headSeq
+    );
+  }
 
   const page = await doc.send(
     new QueryCommand({

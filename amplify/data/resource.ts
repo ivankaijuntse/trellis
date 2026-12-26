@@ -7,11 +7,21 @@ import { opsSince } from '../functions/opsSince/resource';
  *
  * Private spaces are owner/member only and reached through the
  * role-checked appendOps / opsSince Lambda operations, never by
- * direct table access from clients: Op, SpaceCounter and
- * SpaceMember grant no client authorization at all. There is no
- * guest access and no API-key mode in P1 (public gardens are P2
- * copies in separate public tables). Default auth is the Cognito
- * user pool.
+ * direct table access from clients: Op, OpDedupe, SpaceCounter
+ * and SpaceMember grant no client authorization at all. There is
+ * no guest access and no API-key mode in P1 (public gardens are
+ * P2 copies in separate public tables). Default auth is the
+ * Cognito user pool. Space.owner and SpaceMember.userId both hold
+ * the Cognito sub.
+ *
+ * No subscription in P1: a spaceId-only subscription filter would
+ * leak opIds/seqs to any signed-in user who learns a spaceId, and
+ * membership cannot be checked in a subscription resolver.
+ * Clients pull by cursor (the correctness path) until a
+ * membership-checked subscription design exists. Snapshot/
+ * compaction surface is likewise deferred whole (no storage
+ * bucket, no SnapshotMeta) until server-side materialization is
+ * built; SpaceCounter is the sole source of headSeq.
  *
  * DynamoDB is on-demand (Amplify Data default). Do not switch to
  * provisioned capacity to chase free units; at hackathon scale
@@ -25,13 +35,11 @@ const schema = a
         rootId: a.string(),
         theme: a.string(),
         autoTidy: a.boolean(),
-        headSeq: a.integer(),
-        snapshotSeq: a.integer(),
       })
       .authorization((allow) => [
         allow.owner(),
-        allow.resource(appendOps),
-        allow.resource(opsSince),
+        allow.resource(appendOps).to(['read']),
+        allow.resource(opsSince).to(['read']),
       ]),
 
     // Membership rows are Lambda-mediated only (invites are P3);
@@ -46,12 +54,14 @@ const schema = a
       })
       .identifier(['spaceId', 'userId'])
       .authorization((allow) => [
-        allow.resource(appendOps),
-        allow.resource(opsSince),
+        allow.resource(appendOps).to(['read']),
+        allow.resource(opsSince).to(['read']),
       ]),
 
     // The sequenced op log. Key spaceId+seq gives ordered cursor
-    // pages natively; byOpId is the dedupe lookup.
+    // pages natively. Dedupe lives in OpDedupe anchors, not a GSI:
+    // GSI reads are eventually consistent and cannot anchor
+    // exactly-once seq assignment.
     Op: a
       .model({
         spaceId: a.id().required(),
@@ -66,10 +76,24 @@ const schema = a
         v: a.integer(),
       })
       .identifier(['spaceId', 'seq'])
-      .secondaryIndexes((index) => [index('opId').name('byOpId')])
       .authorization((allow) => [
-        allow.resource(appendOps),
-        allow.resource(opsSince),
+        allow.resource(appendOps).to(['read', 'create']),
+        allow.resource(opsSince).to(['read']),
+      ]),
+
+    // Strongly-consistent dedupe anchor per accepted op, written
+    // transactionally with the counter increment.
+    OpDedupe: a
+      .model({
+        spaceId: a.id().required(),
+        opId: a.string().required(),
+        seq: a.integer().required(),
+        opHash: a.string().required(),
+        actorId: a.string(),
+      })
+      .identifier(['spaceId', 'opId'])
+      .authorization((allow) => [
+        allow.resource(appendOps).to(['read', 'create']),
       ]),
 
     // Per-space seq allocator, updated in the same transaction as
@@ -81,18 +105,9 @@ const schema = a
       })
       .identifier(['spaceId'])
       .authorization((allow) => [
-        allow.resource(appendOps),
-        allow.resource(opsSince),
+        allow.resource(appendOps).to(['read', 'create', 'update']),
+        allow.resource(opsSince).to(['read']),
       ]),
-
-    SnapshotMeta: a
-      .model({
-        spaceId: a.id().required(),
-        seq: a.integer().required(),
-        s3Key: a.string().required(),
-        byteSize: a.integer(),
-      })
-      .authorization((allow) => [allow.owner().to(['read'])]),
 
     AppendResult: a.customType({
       opId: a.string().required(),
@@ -136,18 +151,6 @@ const schema = a
       .handler(a.handler.function(opsSince))
       .authorization((allow) => [allow.authenticated()]),
 
-    /*
-     * Optimization only: tells subscribed clients of one space to
-     * pull by cursor. Payload is AppendOpsResult (opIds + seqs, no
-     * note content), filtered server-side by spaceId in
-     * receive.js. Cursor pull remains the correctness path.
-     */
-    onOp: a
-      .subscription()
-      .for(a.ref('appendOps'))
-      .arguments({ spaceId: a.id().required() })
-      .handler(a.handler.custom({ entry: './receive.js' }))
-      .authorization((allow) => [allow.authenticated()]),
   })
   .authorization((allow) => [allow.authenticated()]);
 

@@ -40,17 +40,75 @@ export const OP_TYPES = [
 ];
 
 export function codedError(code, message) {
-  const err = new Error(message);
+  // Code is embedded in the message so it survives AppSync error
+  // serialization to clients (err.code alone does not).
+  const err = new Error('[' + code + '] ' + message);
   err.code = code;
   return err;
 }
 
-export function validateOp(op, spaceId) {
+export const MAX_HLC_SKEW_MS = 5 * 60 * 1000;
+export const MAX_HLC_COUNTER = 1000000;
+
+const NOTE_COLORS = ['leaf', 'dew', 'petal', 'butter', 'lilac', 'clay'];
+
+function isString(v, max) {
+  return typeof v === 'string' && v.length <= (max || 100000);
+}
+function isFiniteNumber(v) {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+// Required/typed payload fields per op type (contract v1). Unknown
+// extra fields are tolerated for forward compatibility within v1;
+// known fields with wrong types are rejected so a malformed client
+// cannot poison every other device's apply path.
+const PAYLOAD_RULES = {
+  'note.create': { noteId: 'id', title: 'title?', body: 'string?', x: 'number?', y: 'number?', color: 'color?', pinned: 'boolean?', collapsed: 'boolean?' },
+  'note.setTitle': { noteId: 'id', title: 'title' },
+  'note.setBody': { noteId: 'id', body: 'string' },
+  'note.move': { noteId: 'id', x: 'number', y: 'number' },
+  'note.setColor': { noteId: 'id', color: 'color' },
+  'note.setPinned': { noteId: 'id', pinned: 'boolean' },
+  'note.setCollapsed': { noteId: 'id', collapsed: 'boolean' },
+  'note.delete': { noteId: 'id' },
+  'edge.add': { kind: 'edgeKind', fromId: 'id', toId: 'id', tieNote: 'string?' },
+  'edge.remove': { kind: 'edgeKind', fromId: 'id', toId: 'id' },
+  'space.rename': { name: 'title' },
+  'space.setRoot': { rootId: 'idOrNull' },
+  'space.setTheme': { theme: 'theme' },
+  'space.setAutoTidy': { autoTidy: 'boolean' },
+};
+
+function checkField(type, field, rule, value) {
+  const optional = rule.endsWith('?');
+  const kind = optional ? rule.slice(0, -1) : rule;
+  if (value === undefined) {
+    if (optional) return;
+    throw codedError('BAD_OP', type + ' payload.' + field + ' is required');
+  }
+  const ok =
+    kind === 'id' ? isString(value, 200) && value.length > 0
+    : kind === 'idOrNull' ? value === null || (isString(value, 200) && value.length > 0)
+    : kind === 'title' ? isString(value, 1000)
+    : kind === 'string' ? isString(value)
+    : kind === 'number' ? isFiniteNumber(value)
+    : kind === 'boolean' ? typeof value === 'boolean'
+    : kind === 'color' ? value === null || NOTE_COLORS.includes(value)
+    : kind === 'edgeKind' ? value === 'branch' || value === 'opposition'
+    : kind === 'theme' ? value === null || value === 'light' || value === 'dark'
+    : false;
+  if (!ok) {
+    throw codedError('BAD_OP', type + ' payload.' + field + ' has wrong type');
+  }
+}
+
+export function validateOp(op, spaceId, now) {
   if (!op || typeof op !== 'object' || Array.isArray(op)) {
     throw codedError('BAD_OP', 'each op must be an object');
   }
   if (op.v !== 1) throw codedError('BAD_OP', 'op.v must be 1');
-  if (typeof op.opId !== 'string' || !op.opId) {
+  if (typeof op.opId !== 'string' || !op.opId || op.opId.length > 200) {
     throw codedError('BAD_OP', 'op.opId is required');
   }
   if (op.spaceId !== spaceId) {
@@ -65,12 +123,26 @@ export function validateOp(op, spaceId) {
   if (!op.payload || typeof op.payload !== 'object' || Array.isArray(op.payload)) {
     throw codedError('BAD_OP', 'op.payload must be an object');
   }
+  const rules = PAYLOAD_RULES[op.type];
+  for (const [field, rule] of Object.entries(rules)) {
+    checkField(op.type, field, rule, op.payload[field]);
+  }
   if (
     !op.hlc ||
-    typeof op.hlc.wall !== 'number' ||
-    typeof op.hlc.counter !== 'number'
+    !isFiniteNumber(op.hlc.wall) ||
+    !Number.isInteger(op.hlc.counter)
   ) {
     throw codedError('BAD_OP', 'op.hlc {wall, counter, deviceId} is required');
+  }
+  // Far-future HLC poisoning: a clock set years ahead would win
+  // every HLC comparison forever. Bound wall time to server time
+  // plus a small skew allowance; counter is bounded too.
+  const serverNow = typeof now === 'number' ? now : Date.now();
+  if (op.hlc.wall < 0 || op.hlc.wall > serverNow + MAX_HLC_SKEW_MS) {
+    throw codedError('BAD_OP', 'op.hlc.wall is outside the accepted window');
+  }
+  if (op.hlc.counter < 0 || op.hlc.counter > MAX_HLC_COUNTER) {
+    throw codedError('BAD_OP', 'op.hlc.counter is out of range');
   }
   // Clients never assign seq; a forged seq must not enter the log.
   if (op.seq !== undefined) {
@@ -79,7 +151,7 @@ export function validateOp(op, spaceId) {
   return op;
 }
 
-export function validateBatch(spaceId, ops) {
+export function validateBatch(spaceId, ops, now) {
   if (typeof spaceId !== 'string' || !spaceId) {
     throw codedError('BAD_REQUEST', 'spaceId is required');
   }
@@ -99,7 +171,7 @@ export function validateBatch(spaceId, ops) {
       'appendOps accepts at most ' + MAX_BATCH_BYTES + ' bytes'
     );
   }
-  ops.forEach((op) => validateOp(op, spaceId));
+  ops.forEach((op) => validateOp(op, spaceId, now));
   return ops;
 }
 
@@ -113,17 +185,23 @@ export function validateBatch(spaceId, ops) {
  * batch itself dedupe against their first occurrence.
  */
 export function planAppend({ existingByOpId, headSeq, ops }) {
-  const seen = Object.assign({}, existingByOpId);
+  // Map, not a plain object: opIds like '__proto__' or
+  // 'constructor' must not collide with Object.prototype members
+  // and silently vanish from the log (board #650).
+  const seen =
+    existingByOpId instanceof Map
+      ? new Map(existingByOpId)
+      : new Map(Object.entries(existingByOpId || {}));
   let seq = headSeq;
   const results = [];
   const newOps = [];
   for (const op of ops) {
-    if (seen[op.opId] !== undefined) {
-      results.push({ opId: op.opId, seq: seen[op.opId], deduped: true });
+    if (seen.has(op.opId)) {
+      results.push({ opId: op.opId, seq: seen.get(op.opId), deduped: true });
       continue;
     }
     seq += 1;
-    seen[op.opId] = seq;
+    seen.set(op.opId, seq);
     const stored = Object.assign({}, op, { seq });
     newOps.push(stored);
     results.push({ opId: op.opId, seq });
@@ -152,11 +230,13 @@ export function clampCursor(cursorSeq) {
  * private spaces are never guest-readable, gardens are copies in
  * separate public tables (P2).
  */
-export function roleFor({ space, members, userId }) {
+export function roleFor({ space, member, members, userId }) {
   if (!userId || !space) return null;
+  // Space.owner holds the Cognito sub (allow.owner()); member rows
+  // key userId by sub as well. Never compare against email/username.
   if (space.owner === userId || space.ownerId === userId) return 'owner';
-  const member = (members || []).find((m) => m.userId === userId);
-  return member ? member.role : null;
+  const row = member || (members || []).find((m) => m.userId === userId);
+  return row && row.userId === userId ? row.role : null;
 }
 
 export function canAppend(role) {

@@ -1,7 +1,6 @@
 import { defineBackend } from '@aws-amplify/backend';
 import { auth } from './auth/resource';
 import { data } from './data/resource';
-import { storage } from './storage/resource';
 import { appendOps } from './functions/appendOps/resource';
 import { opsSince } from './functions/opsSince/resource';
 
@@ -14,7 +13,6 @@ import { opsSince } from './functions/opsSince/resource';
 const backend = defineBackend({
   auth,
   data,
-  storage,
   appendOps,
   opsSince,
 });
@@ -30,10 +28,14 @@ for (const fn of [backend.appendOps, backend.opsSince]) {
   lambda.addEnvironment('MEMBER_TABLE', tables['SpaceMember'].tableName);
   lambda.addEnvironment('OP_TABLE', tables['Op'].tableName);
   lambda.addEnvironment('COUNTER_TABLE', tables['SpaceCounter'].tableName);
-  lambda.addEnvironment('OP_BY_OPID_INDEX', 'byOpId');
+  lambda.addEnvironment('DEDUPE_TABLE', tables['OpDedupe'].tableName);
   tables['Space'].grantReadData(lambda);
   tables['SpaceMember'].grantReadData(lambda);
-  tables['Op'].grantReadWriteData(lambda);
 }
+// Least privilege: opsSince is read-only everywhere; only
+// appendOps writes op/dedupe/counter rows.
+tables['Op'].grantReadData(backend.opsSince.resources.lambda);
+tables['Op'].grantReadWriteData(backend.appendOps.resources.lambda);
+tables['OpDedupe'].grantReadWriteData(backend.appendOps.resources.lambda);
 tables['SpaceCounter'].grantReadWriteData(backend.appendOps.resources.lambda);
 tables['SpaceCounter'].grantReadData(backend.opsSince.resources.lambda);

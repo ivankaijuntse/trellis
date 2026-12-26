@@ -52,23 +52,23 @@ async function main() {
   check('op shape validation rejects forged/foreign/malformed ops', () => {
     assert.throws(() => core.validateBatch('space-1', [op('note.explode')]), /unknown op type/);
     assert.throws(
-      () => core.validateBatch('space-1', [op('note.create', {}, { spaceId: 'space-2' })]),
+      () => core.validateBatch('space-1', [op('note.create', { noteId: 'note-1' }, { spaceId: 'space-2' })]),
       /must match/
     );
     assert.throws(
-      () => core.validateBatch('space-1', [op('note.create', {}, { seq: 7 })]),
+      () => core.validateBatch('space-1', [op('note.create', { noteId: 'note-1' }, { seq: 7 })]),
       /server-assigned/
     );
     assert.throws(
-      () => core.validateBatch('space-1', [op('note.create', {}, { v: 2 })]),
+      () => core.validateBatch('space-1', [op('note.create', { noteId: 'note-1' }, { v: 2 })]),
       /op\.v must be 1/
     );
     assert.throws(
-      () => core.validateBatch('space-1', [op('note.create', {}, { payload: null })]),
+      () => core.validateBatch('space-1', [op('note.create', { noteId: 'note-1' }, { payload: null })]),
       /payload/
     );
     for (const type of core.OP_TYPES) {
-      core.validateBatch('space-1', [op(type, { noteId: 'note-1' })]);
+      core.validateBatch('space-1', [op(type, { noteId: 'note-1', title: 't', body: 'b', x: 1, y: 2, color: null, pinned: true, collapsed: false, kind: 'branch', fromId: 'a', toId: 'b', name: 'n', rootId: null, theme: null, autoTidy: true })]);
     }
   });
 
@@ -152,6 +152,71 @@ async function main() {
       !core.needsCompaction({ headSeq: 5, snapshotSeq: 5, snapshotAt: now - 8 * 86400000, now })
     );
   });
+
+  check('planAppend survives prototype-named opIds (board #650)', () => {
+    const ops = ['__proto__', 'constructor', 'toString', 'hasOwnProperty'].map(
+      (opId) => op('note.create', { noteId: 'note-x' }, { opId })
+    );
+    const plan = core.planAppend({ existingByOpId: new Map(), headSeq: 0, ops });
+    assert.strictEqual(plan.newOps.length, 4);
+    assert.deepStrictEqual(plan.results.map((r) => r.seq), [1, 2, 3, 4]);
+    const again = core.planAppend({
+      existingByOpId: new Map(plan.results.map((r) => [r.opId, r.seq])),
+      headSeq: 4,
+      ops,
+    });
+    assert.ok(again.results.every((r) => r.deduped));
+    assert.strictEqual(again.newOps.length, 0);
+  });
+
+  check('HLC bounds and payload field types validated (board #650)', () => {
+    const now = 2000000;
+    const good = op('note.setTitle', { noteId: 'note-1', title: 'hi' });
+    core.validateBatch('space-1', [good], now);
+    const future = op('note.setTitle', { noteId: 'note-1', title: 'hi' },
+      { hlc: { wall: now + 365 * 86400000, counter: 0, deviceId: 'device-a' } });
+    assert.throws(() => core.validateBatch('space-1', [future], now), /hlc\.wall/);
+    const bigCounter = op('note.setTitle', { noteId: 'note-1', title: 'hi' },
+      { hlc: { wall: now, counter: 99999999, deviceId: 'device-a' } });
+    assert.throws(() => core.validateBatch('space-1', [bigCounter], now), /hlc\.counter/);
+    assert.throws(
+      () => core.validateBatch('space-1', [op('note.setTitle', { noteId: 'note-1', title: 42 })], now),
+      /payload\.title/
+    );
+    assert.throws(
+      () => core.validateBatch('space-1', [op('note.move', { noteId: 'note-1', x: 'left', y: 1 })], now),
+      /payload\.x/
+    );
+    assert.throws(
+      () => core.validateBatch('space-1', [op('edge.add', { kind: 'sideways', fromId: 'a', toId: 'b' })], now),
+      /payload\.kind/
+    );
+    assert.throws(
+      () => core.validateBatch('space-1', [op('note.delete', {})], now),
+      /payload\.noteId is required/
+    );
+    // Error codes are embedded in messages for AppSync surfacing.
+    try {
+      core.requireRole(null, core.canRead, 'read');
+      assert.fail('should throw');
+    } catch (err) {
+      assert.match(err.message, /^\[FORBIDDEN\]/);
+    }
+  });
+
+  check('no subscription or snapshot surface leaks (board #650)', () => {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const data = fs.readFileSync(path.join(__dirname, '..', 'amplify/data/resource.ts'), 'utf8');
+    assert.ok(!data.includes('a.subscription'), 'onOp subscription must stay removed');
+    assert.ok(!data.includes('SnapshotMeta:'), 'snapshot surface deferred whole');
+    assert.ok(data.includes('OpDedupe'), 'dedupe anchor model present');
+    assert.ok(!fs.existsSync(path.join(__dirname, '..', 'amplify/storage/resource.ts')));
+    const backend = fs.readFileSync(path.join(__dirname, '..', 'amplify/backend.ts'), 'utf8');
+    assert.ok(backend.includes("tables['Op'].grantReadData(backend.opsSince"),
+      'opsSince read-only grant');
+  });
+
 
   console.log('\nbackend: ' + checks + ' checks passed');
 }
