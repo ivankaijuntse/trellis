@@ -1,13 +1,36 @@
 # Trellis
 
-A pocket garden in one HTML file. Water the vine to grow six blooms, then start again. Open `public/index.html` directly in a browser. No packages or build step are required.
+A notes garden: spaces of notes joined by branch links, local-first
+in the browser (IndexedDB), with opt-in sync to an Amplify Gen 2
+backend (Cognito sign-in, AppSync op log). Open `public/index.html`
+in a browser — no packages or build step. Without backend config it
+runs in a clearly labelled local-only mode and edits queue in the
+offline outbox.
 
-## Preview
+## Live sync / preview deployment
 
-The AWS Agent Toolkit's `aws-amplify` skill guided the static layout and Amplify Gen 3 deployment. Only `public/` is uploaded. From the repository root with the intended AWS profile active in `us-east-2`, run
+Only `public/` is uploaded. The frontend loads its backend config
+at runtime from `./amplify_outputs.json` beside `index.html`, so
+the deploy-generated file must be placed at
+`public/amplify_outputs.json` in the uploaded tree (it is
+gitignored; never commit real or invented outputs). With it
+present, the shell offers sign-in and syncs via `appendOps` /
+`opsSince`; without it, it stays local-only.
+
+From the repository root with the intended AWS profile active in
+`us-east-2`, after placing the outputs file:
 
 ```sh
 aws amplifygen3 deploy -e preview --prebuilt public
 ```
 
-This is a manual preview deployment. No Git-based deployment workflow is configured.
+This is a manual preview deployment. No Git-based deployment
+workflow is configured. See `NOTES.md` (auth/live-backend wiring)
+and `amplify/README.md` (backend) for the contracts and the
+owner deploy handoff.
+
+## Tests
+
+```sh
+node tests/run-all.cjs
+```
