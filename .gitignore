@@ -1,0 +1,5 @@
+node_modules/
+cdk.out/
+.amplify/
+amplify_outputs.json
+amplify_outputs.ts

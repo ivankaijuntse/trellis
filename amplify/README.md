@@ -48,27 +48,38 @@ on-demand bills from the first request but at cents scale).
 Prerequisites: AWS profile for the intended account with region
 **us-east-2** (matches the current preview), Node 20+.
 
-1. Install backend tooling (adds `package.json` devDependencies;
-   agents left this to the deploy step so versions are current):
+1. Install the pinned backend tooling from the committed lockfile
+   (board #669; do not install unpinned latest — TypeScript 7
+   breaks `@aws-amplify/data-schema` conditional types, so
+   composite identifiers stop typechecking, and model-level
+   `allow.resource()` does not exist in `@aws-amplify/backend`
+   1.25):
 
    ```sh
-   npm install --save-dev @aws-amplify/backend @aws-amplify/backend-cli typescript @types/node
-   npm install aws-amplify
+   npm ci
    ```
 
-2. Typecheck / synth before creating anything:
+2. Typecheck, synth, and backend tests before creating anything.
+   Synth is local only (dummy account/region context, no AWS
+   credentials, no deploy) and writes `cdk.out/`:
 
    ```sh
-   npx tsc --noEmit -p amplify/tsconfig.json
+   npm run typecheck
+   npm run synth
+   npm run test:backend
    ```
 
-   Known unverified points for the skill agent to confirm at synth
-   time (this code was written without deploying):
-   `allow.resource(...).to([...])` scoping on Lambda-only models,
-   composite identifiers, and table env-var wiring in `backend.ts`
-   (functions are in the `data` resource group to avoid circular
-   stack dependencies). Fix forward in a follow-up PR if synth
-   disagrees; do not hand-edit generated resources in the console.
+   Deployment blockers fixed in board #669, each reproduced
+   locally first: unpinned installs pulling TypeScript 7
+   (identifier/handler type errors); `allow.resource(...)` on
+   models (removed — the Lambdas use DynamoDB directly under
+   IAM grants in `backend.ts`, Lambda-only models are deny-all
+   `allow.authenticated().to([])`, `Space` stays owner-only, no
+   guest/API-key access); `resources.lambda.addEnvironment`
+   missing on the `IFunction` type (cast to the CDK `Function`
+   construct); missing `package.json`/lockfile and handler SDK
+   dependencies (`@aws-sdk/client-dynamodb`,
+   `@aws-sdk/lib-dynamodb` are now declared and pinned).
 
 3. Sandbox first (one sandbox max, it is a full second copy of
    every table/pool):

@@ -378,15 +378,36 @@ async function main() {
     const read = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
     assert.ok(read('amplify/functions/opsSince/handler.ts').includes('ConsistentRead: true'));
     const data = read('amplify/data/resource.ts');
-    // Only the two custom operations keep allow.authenticated();
+    // The two custom operations keep allow.authenticated(); the
+    // four Lambda-only models are deny-all to([]) (board #669);
     // the schema-level grant is gone.
-    assert.strictEqual((data.match(/allow\.authenticated\(\)/g) || []).length, 2);
+    assert.strictEqual((data.match(/\[allow\.authenticated\(\)\.to\(\[\]\)\]/g) || []).length, 4);
+    assert.strictEqual((data.match(/\[allow\.authenticated\(\)\]/g) || []).length, 2);
     const handler = read('amplify/functions/appendOps/handler.ts');
     assert.ok(handler.includes('writeOpRows'), 'tx2 goes through writeOpRows');
     assert.ok(!handler.includes('op.actorId || userId'), 'no client actorId fallback');
     assert.ok(!handler.includes('createHash'), 'anchor hash lives in ops-core');
   });
 
+
+  check('deploy blockers stay fixed: exact pins, no allow.resource (board #669)', () => {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const read = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
+    const pkg = JSON.parse(read('package.json'));
+    for (const section of ['dependencies', 'devDependencies']) {
+      for (const [name, version] of Object.entries(pkg[section] || {})) {
+        assert.match(version, /^\d+\.\d+\.\d+$/, name + ' must be pinned exactly');
+      }
+    }
+    // TypeScript 7 breaks @aws-amplify/data-schema conditional
+    // types (composite identifiers stop typechecking).
+    assert.match(pkg.devDependencies.typescript, /^5\./);
+    const data = read('amplify/data/resource.ts');
+    assert.ok(!data.includes('[allow.resource('), 'no GraphQL resource grant');
+    assert.ok(!data.includes('[allow.guest(') && !data.includes('[allow.publicApiKey('));
+    assert.strictEqual((data.match(/allow\.owner\(\)/g) || []).length, 1);
+  });
 
   console.log('\nbackend: ' + checks + ' checks passed');
 }

@@ -1,0 +1,28 @@
+{
+  "name": "trellis",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Trellis notes garden \u2014 static frontend in public/, Amplify Gen 2 backend in amplify/",
+  "scripts": {
+    "typecheck": "tsc --noEmit -p amplify/tsconfig.json",
+    "test:backend": "node tests/backend.test.cjs",
+    "test": "node tests/run-all.cjs",
+    "synth": "tsx amplify/synth.ts"
+  },
+  "devDependencies": {
+    "@aws-amplify/backend": "1.25.1",
+    "@aws-amplify/backend-cli": "1.10.1",
+    "@types/node": "22.20.8",
+    "aws-cdk-lib": "2.279.0",
+    "constructs": "10.8.1",
+    "tsx": "4.23.16",
+    "typescript": "5.9.3"
+  },
+  "dependencies": {
+    "@aws-sdk/client-dynamodb": "3.1197.0",
+    "@aws-sdk/lib-dynamodb": "3.1197.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

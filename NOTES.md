@@ -287,3 +287,25 @@ this command is the check of record and PRs quote its output.
   anchor) rather than silently deduping. Regression check in
   `tests/backend.test.cjs`. PR #5 branch also updated onto main
   `9b48acb` (PR #3/#4 merged) via merge, no force-push.
+- 2026-12-26 (board #669): Gen 2 deployment fixes integrated into
+  main so redeploy needs no isolated-copy patch. Root
+  `package.json` + lockfile pin exact backend tooling
+  (`@aws-amplify/backend` 1.25.1, backend-cli 1.10.1, TypeScript
+  5.9.3 — TS 7 breaks data-schema conditional types and composite
+  identifiers stop typechecking — aws-cdk-lib/constructs, tsx,
+  `@types/node` 22, handler `@aws-sdk/*-dynamodb`). Model-level
+  `allow.resource()` does not exist in backend 1.25 and schema
+  level would grant the Lambdas GraphQL access to every model,
+  so it is gone: `Space` owner-only, custom operations
+  authenticated-only with handler role checks, Lambda-only models
+  (`SpaceMember`/`Op`/`OpDedupe`/`SpaceCounter`) deny-all
+  `allow.authenticated().to([])` (synth rejects rule-less
+  models); Lambda access stays direct DynamoDB under IAM grants
+  in `backend.ts` (opsSince read-only), whose
+  `resources.lambda` is cast to the CDK `Function` type for
+  `addEnvironment`. `npm run typecheck`, `npm run synth`
+  (local-only CDK synth via `amplify/synth.ts`, dummy
+  account/region, no deploy/credentials) and backend tests are
+  the pre-deploy gate; see `amplify/README.md`. No frontend,
+  contract, or authz weakening: no guest/API-key mode, private
+  spaces remain owner/member via role-checked operations.

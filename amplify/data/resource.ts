@@ -8,9 +8,17 @@ import { opsSince } from '../functions/opsSince/resource';
  * Private spaces are owner/member only and reached through the
  * role-checked appendOps / opsSince Lambda operations, never by
  * direct table access from clients: Op, OpDedupe, SpaceCounter
- * and SpaceMember grant no client authorization at all. There is
- * no guest access and no API-key mode in P1 (public gardens are
- * P2 copies in separate public tables). Default auth is the
+ * and SpaceMember carry a deny-all rule
+ * (allow.authenticated().to([]) — synth rejects a model with no
+ * rules, and an empty operation list grants nothing), so no
+ * client (signed-in or guest) can reach them through GraphQL.
+ * The Lambdas talk to DynamoDB directly under the IAM grants in
+ * backend.ts (least privilege there: opsSince read-only); model
+ * level allow.resource() does not exist in @aws-amplify/backend
+ * 1.25 (resource grants are schema-level and would give the
+ * functions GraphQL access to every model), so it is deliberately
+ * not used. There is no guest access and no API-key mode in P1
+ * (public gardens are P2 copies in separate public tables). Default auth is the
  * Cognito user pool. Space.owner and SpaceMember.userId both hold
  * the Cognito sub.
  *
@@ -36,11 +44,7 @@ const schema = a
         theme: a.string(),
         autoTidy: a.boolean(),
       })
-      .authorization((allow) => [
-        allow.owner(),
-        allow.resource(appendOps).to(['read']),
-        allow.resource(opsSince).to(['read']),
-      ]),
+      .authorization((allow) => [allow.owner()]),
 
     // Membership rows are Lambda-mediated only (invites are P3);
     // clients cannot list or forge them.
@@ -53,10 +57,7 @@ const schema = a
         color: a.string(),
       })
       .identifier(['spaceId', 'userId'])
-      .authorization((allow) => [
-        allow.resource(appendOps).to(['read']),
-        allow.resource(opsSince).to(['read']),
-      ]),
+      .authorization((allow) => [allow.authenticated().to([])]),
 
     // The sequenced op log. Key spaceId+seq gives ordered cursor
     // pages natively. Dedupe lives in OpDedupe anchors, not a GSI:
@@ -76,10 +77,7 @@ const schema = a
         v: a.integer(),
       })
       .identifier(['spaceId', 'seq'])
-      .authorization((allow) => [
-        allow.resource(appendOps).to(['read', 'create']),
-        allow.resource(opsSince).to(['read']),
-      ]),
+      .authorization((allow) => [allow.authenticated().to([])]),
 
     // Strongly-consistent dedupe anchor per accepted op, written
     // transactionally with the counter increment.
@@ -92,9 +90,7 @@ const schema = a
         actorId: a.string(),
       })
       .identifier(['spaceId', 'opId'])
-      .authorization((allow) => [
-        allow.resource(appendOps).to(['read', 'create']),
-      ]),
+      .authorization((allow) => [allow.authenticated().to([])]),
 
     // Per-space seq allocator, updated in the same transaction as
     // the op puts it numbers.
@@ -104,10 +100,7 @@ const schema = a
         nextSeq: a.integer().required(),
       })
       .identifier(['spaceId'])
-      .authorization((allow) => [
-        allow.resource(appendOps).to(['read', 'create', 'update']),
-        allow.resource(opsSince).to(['read']),
-      ]),
+      .authorization((allow) => [allow.authenticated().to([])]),
 
     AppendResult: a.customType({
       opId: a.string().required(),
@@ -152,10 +145,12 @@ const schema = a
       .authorization((allow) => [allow.authenticated()]),
 
   });
-// No schema-level authorization (board #660): every model and
-// operation above carries its own rule, and a schema-wide
-// an authenticated-wide grant would silently cover the next model
-// added without one.
+// No schema-level authorization (board #660/#669): a schema-wide
+// grant would silently cover the next model added without its own
+// rule, and a schema-level allow.resource() would hand the Lambda
+// functions GraphQL access to every model. Space is owner-only,
+// the custom operations are authenticated-only (role checks run
+// in the handlers), and the Lambda-only models are deny-all.
 
 export type Schema = ClientSchema<typeof schema>;
 

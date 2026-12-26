@@ -1,4 +1,5 @@
 import { defineBackend } from '@aws-amplify/backend';
+import type { Function as LambdaFunction } from 'aws-cdk-lib/aws-lambda';
 import { auth } from './auth/resource';
 import { data } from './data/resource';
 import { appendOps } from './functions/appendOps/resource';
@@ -10,7 +11,7 @@ import { opsSince } from './functions/opsSince/resource';
  * deploying AWS profile, see amplify/README.md). Agents do not
  * deploy this; the owner deploys via their skill agent.
  */
-const backend = defineBackend({
+export const backend = defineBackend({
   auth,
   data,
   appendOps,
@@ -23,7 +24,9 @@ const backend = defineBackend({
 // the data resource group to avoid circular stack dependencies.
 const tables = backend.data.resources.tables;
 for (const fn of [backend.appendOps, backend.opsSince]) {
-  const lambda = fn.resources.lambda;
+  // resources.lambda is typed IFunction, which has no
+  // addEnvironment; the construct is a CDK Function.
+  const lambda = fn.resources.lambda as LambdaFunction;
   lambda.addEnvironment('SPACE_TABLE', tables['Space'].tableName);
   lambda.addEnvironment('MEMBER_TABLE', tables['SpaceMember'].tableName);
   lambda.addEnvironment('OP_TABLE', tables['Op'].tableName);
