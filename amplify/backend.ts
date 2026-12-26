@@ -1,4 +1,6 @@
 import { defineBackend } from '@aws-amplify/backend';
+import { Stack, RemovalPolicy } from 'aws-cdk-lib';
+import { Table, BillingMode, AttributeType } from 'aws-cdk-lib/aws-dynamodb';
 import { auth } from './auth/resource';
 import { data } from './data/resource';
 import { appendOps } from './functions/appendOps/resource';
@@ -17,18 +19,34 @@ const backend = defineBackend({
   opsSince,
 });
 
-// The handlers talk to DynamoDB directly (transactions, GSI dedupe
-// lookups) rather than through the GraphQL API, so they need table
+// The handlers talk to DynamoDB directly (transactions and consistent
+// dedupe lookups) rather than through the GraphQL API, so they need table
 // names in env and IAM grants on the tables. Both functions live in
 // the data resource group to avoid circular stack dependencies.
-const tables = backend.data.resources.tables;
+// Internal tables deliberately have no GraphQL CRUD surface.
+const dataStack = Stack.of(backend.data.resources.graphqlApi);
+function internalTable(name: string, sortKey?: string) {
+  return new Table(dataStack, name, {
+    partitionKey: { name: 'spaceId', type: AttributeType.STRING },
+    sortKey: sortKey ? { name: sortKey, type: sortKey === 'seq' ? AttributeType.NUMBER : AttributeType.STRING } : undefined,
+    billingMode: BillingMode.PAY_PER_REQUEST,
+    removalPolicy: RemovalPolicy.RETAIN,
+  });
+}
+const tables = {
+  Space: backend.data.resources.tables['Space'],
+  SpaceMember: internalTable('SpaceMember', 'userId'),
+  Op: internalTable('Op', 'seq'),
+  OpDedupe: internalTable('OpDedupe', 'opId'),
+  SpaceCounter: internalTable('SpaceCounter'),
+};
 for (const fn of [backend.appendOps, backend.opsSince]) {
   const lambda = fn.resources.lambda;
-  lambda.addEnvironment('SPACE_TABLE', tables['Space'].tableName);
-  lambda.addEnvironment('MEMBER_TABLE', tables['SpaceMember'].tableName);
-  lambda.addEnvironment('OP_TABLE', tables['Op'].tableName);
-  lambda.addEnvironment('COUNTER_TABLE', tables['SpaceCounter'].tableName);
-  lambda.addEnvironment('DEDUPE_TABLE', tables['OpDedupe'].tableName);
+  fn.addEnvironment('SPACE_TABLE', tables['Space'].tableName);
+  fn.addEnvironment('MEMBER_TABLE', tables['SpaceMember'].tableName);
+  fn.addEnvironment('OP_TABLE', tables['Op'].tableName);
+  fn.addEnvironment('COUNTER_TABLE', tables['SpaceCounter'].tableName);
+  fn.addEnvironment('DEDUPE_TABLE', tables['OpDedupe'].tableName);
   tables['Space'].grantReadData(lambda);
   tables['SpaceMember'].grantReadData(lambda);
 }
