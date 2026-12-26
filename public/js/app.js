@@ -304,47 +304,61 @@
     }).then(refreshSpaces);
   }
 
-  function syncAllSpaces() {
-    return store.listSpaces().then(function (summaries) {
-      return summaries.reduce(function (chain, summary) {
-        return chain.then(function () {
-          return syncOne(summary.id).catch(function () {
-            /* per-space status already reported */
+  // Discover spaces this account owns on the server and
+  // materialise any we do not have locally (second-device
+  // convergence). Runs on every sync — sign-in, the 30s poll,
+  // and Sync now — so a space created on another signed-in
+  // device appears without a reload (board #673).
+  function discoverRemoteSpaces() {
+    if (!transport || !signedInEmail) return Promise.resolve();
+    return transport.listRemoteSpaces().then(function (remoteSpaces) {
+      return store.listSpaces().then(function (local) {
+        var known = Object.create(null);
+        local.forEach(function (s) { known[s.id] = true; });
+        return remoteSpaces.reduce(function (chain, remote) {
+          if (known[remote.id]) return chain;
+          return chain.then(function () {
+            return store.putSpace(Model.createSpace({
+              id: remote.id,
+              name: remote.name || 'Untitled space',
+              rootId: remote.rootId || null,
+              theme: remote.theme || null,
+              autoTidy: !!remote.autoTidy,
+            }));
           });
-        });
-      }, Promise.resolve());
+        }, Promise.resolve());
+      });
     });
   }
 
-  // Sign-in path: discover spaces this account owns on the server
-  // (second-device convergence), materialise any we do not have
-  // locally, then push/pull every space. Local spaces created
-  // signed-out keep their queued outbox ops and push now.
+  function syncAllSpaces() {
+    // Discovery first, then push/pull every local space
+    // (including any just materialised). A discovery failure
+    // (e.g. offline) must not block syncing local spaces;
+    // per-space status reports real sync errors.
+    return discoverRemoteSpaces()
+      .catch(function () { /* local sync still attempted */ })
+      .then(function () { return store.listSpaces(); })
+      .then(function (summaries) {
+        return summaries.reduce(function (chain, summary) {
+          return chain.then(function () {
+            return syncOne(summary.id).catch(function () {
+              /* per-space status already reported */
+            });
+          });
+        }, Promise.resolve());
+      });
+  }
+
+  // Sign-in path: discover + push/pull every space (via
+  // syncAllSpaces). Local spaces created signed-out keep their
+  // queued outbox ops and push now.
   function startSync(email) {
     signedInEmail = email;
     els['sync-now'].hidden = false;
     if (startingSync) return startingSync;
     setStatus('Signed in as ' + email + '; syncing…');
-    startingSync = transport.listRemoteSpaces()
-      .then(function (remoteSpaces) {
-        return store.listSpaces().then(function (local) {
-          var known = {};
-          local.forEach(function (s) { known[s.id] = true; });
-          return remoteSpaces.reduce(function (chain, remote) {
-            if (known[remote.id]) return chain;
-            return chain.then(function () {
-              return store.putSpace(Model.createSpace({
-                id: remote.id,
-                name: remote.name || 'Untitled space',
-                rootId: remote.rootId || null,
-                theme: remote.theme || null,
-                autoTidy: !!remote.autoTidy,
-              }));
-            });
-          }, Promise.resolve());
-        });
-      })
-      .then(syncAllSpaces)
+    startingSync = syncAllSpaces()
       .then(function () {
         if (!currentSpaceId) {
           return store.listSpaces().then(function (summaries) {
