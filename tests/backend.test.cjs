@@ -275,6 +275,39 @@ async function main() {
     );
   });
 
+  check('__proto__ extras enter canonical hash (board #663)', () => {
+    // JSON.parse makes '__proto__' an own key, as on the wire; an
+    // object literal would set the prototype instead.
+    const withProto = (x) => Object.assign({}, op('note.create',
+      JSON.parse('{"noteId":"note-1","__proto__":{"x":' + x + '}}')),
+      { opId: 'op-proto', clientTs: 4242,
+        hlc: { wall: 4242, counter: 0, deviceId: 'device-a' } });
+    const a = withProto(1);
+    const b = withProto(2);
+    // Anchor hash: differing only in payload.__proto__ must differ,
+    // and identical content must still match (retry dedupe).
+    assert.notStrictEqual(core.opHash(a), core.opHash(b));
+    assert.strictEqual(core.opHash(a), core.opHash(withProto(1)));
+    assert.ok(core.canonicalOp(a).includes('"__proto__":{"x":1}'));
+    // In-batch: same opId, differing __proto__ extra -> BAD_OP,
+    // not a silent dedupe; identical duplicate still dedupes.
+    assert.throws(
+      () => core.planAppend({ existingByOpId: {}, headSeq: 0, ops: [a, b] }),
+      /different content/
+    );
+    const plan = core.planAppend({
+      existingByOpId: {}, headSeq: 0, ops: [a, withProto(1)],
+    });
+    assert.strictEqual(plan.newOps.length, 1);
+    // hlc extras are canonicalized the same way.
+    const hlcProto = (x) => Object.assign({}, a, {
+      payload: { noteId: 'note-1' },
+      hlc: JSON.parse('{"wall":4242,"counter":0,"deviceId":"device-a",' +
+        '"__proto__":{"x":' + x + '}}'),
+    });
+    assert.notStrictEqual(core.opHash(hlcProto(1)), core.opHash(hlcProto(2)));
+  });
+
   check('actorId spoofing and server fields rejected (board #660)', () => {
     assert.throws(
       () => core.validateBatch('space-1', [op('note.create', { noteId: 'n' }, { actorId: 'victim' })]),

@@ -208,7 +208,11 @@ export function validateBatch(spaceId, ops, now) {
 function canonicalValue(value) {
   if (Array.isArray(value)) return value.map(canonicalValue);
   if (value && typeof value === 'object') {
-    const out = {};
+    // Null-prototype: a plain {} swallows an own '__proto__' key
+    // (payload/hlc extras) via the prototype setter, so ops
+    // differing only there would hash identically and silently
+    // dedupe instead of rejecting as different content (#663).
+    const out = Object.create(null);
     for (const key of Object.keys(value).sort()) {
       if (value[key] !== undefined) out[key] = canonicalValue(value[key]);
     }
@@ -222,7 +226,7 @@ const OP_CONTENT_FIELDS = [
 ];
 
 export function canonicalOp(op) {
-  const content = {};
+  const content = Object.create(null);
   for (const field of OP_CONTENT_FIELDS) {
     if (op[field] !== undefined) content[field] = canonicalValue(op[field]);
   }
