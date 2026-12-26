@@ -277,3 +277,13 @@ this command is the check of record and PRs quote its output.
   above: restore/forced `setCursor` must not jump over unconfirmed
   pending ops. No payload/contract shape change (`createdAt`
   stays optional).
+- 2026-12-26 (board #663, advisory #662 on PR #5): lane G
+  `canonicalValue`/`canonicalOp` in
+  `amplify/functions/shared/ops-core.mjs` now build
+  null-prototype objects, so an own `__proto__` key in payload/hlc
+  extras enters the canonical op/anchor hash instead of being
+  swallowed by the prototype setter; same-opId ops differing only
+  there now reject as different content (in-batch and against the
+  anchor) rather than silently deduping. Regression check in
+  `tests/backend.test.cjs`. PR #5 branch also updated onto main
+  `9b48acb` (PR #3/#4 merged) via merge, no force-push.
