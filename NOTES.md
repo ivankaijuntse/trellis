@@ -342,3 +342,13 @@ this command is the check of record and PRs quote its output.
   SRP server-side verification, transport wire shapes, entry
   shell). Live sign-in/sync unverified until owner/Codex places
   the real outputs file and redeploys the frontend.
+- 2026-12-26 (board #673): Codex review fixes on PR #7.
+  auth-ui `CONFIRMED_SIGN_IN` now settles `state: 'signed-out'`
+  as well as `mode: 'sign-in'` (was leaving `state: 'confirm'`,
+  re-rendering the confirmation form). Remote-space discovery
+  extracted to `discoverRemoteSpaces()` in `public/js/app.js`
+  and run at the head of `syncAllSpaces()`, so the 30s poll and
+  Sync now materialise spaces created on another signed-in
+  device without a reload; a discovery failure does not block
+  local-space sync. Regression pins in
+  `tests/backend-client.test.cjs`.
