@@ -1,0 +1,279 @@
+# Trellis — notes and contracts
+
+Trellis is a notes garden: spaces of notes joined by branch links
+(parent → child, multiple parents allowed, loops refused) and
+opposition links (undirected, can coexist with a branch). It is a
+fresh implementation built lane by lane; the differentiating features
+are sync, public gardens and collaboration, in that order. No build
+step, no packages: plain HTML/CSS/JS under `public/`, tests under
+`tests/` run with Node only.
+
+This file is the contract other lanes stub against. Changing a frozen
+shape below is a contract change: update this file in the same PR and
+flag it for the integrator. Append new entries to Recent work; do not
+rewrite history.
+
+## Lane ownership (one writer per area)
+
+| Lane | Owns | Notes |
+| --- | --- | --- |
+| 0/A model+storage | `NOTES.md` contracts, `tests/` harness, `public/js/model.js`, `public/js/storage.js`, `public/js/oplog.js` | This lane. Codec/share formats join lane A later. |
+| UI | `public/index.html`, `public/css/`, `public/js/app.js`, `public/js/canvas.js` | Consumes lane 0/A APIs via an adapter; script order model → oplog → storage → canvas → app. |
+| H sync client | `public/js/sync.js`, `public/js/auth-ui.js`, `tests/sync.*` | Transport only: reads outbox, acks, hands pulled ops to `applyRemote`. Never writes spaces directly. |
+| G backend | `amplify/**` | Starts only after the owner confirms the Amplify generation; no deploy/AWS work by builders. |
+| I gardens | `public/js/gardens.js`, search UI, `tests/gardens.*` | Publish is a copy into public tables, never a view into private data. |
+| J collab | `public/js/collab.js`, `tests/collab.*` | Presence/invites on the same op log; cuttable at the checkpoint. |
+| Layout/panel/search | `public/js/layout.js`, `public/js/panel.js`, `public/js/search.js` | Against the model API only. |
+
+Shared append points: this file's Recent work and README. Everything
+else is single-lane; claim exact file areas on the board before
+editing.
+
+## Data shapes (contract v1)
+
+```js
+space = {
+  v: 1, id, name, rootId /* noteId | null */,
+  theme /* 'light' | 'dark' | null = follow system */,
+  autoTidy /* bool */, createdAt, updatedAt /* ms epoch */,
+  notes:      { [noteId]: note },
+  links:      { [linkId]: link },
+  tombstones: { [noteId]: { deletedAt, opId } },
+}
+note = {
+  id, title, body, x, y,
+  color /* 'leaf'|'dew'|'petal'|'butter'|'lilac'|'clay'|null */,
+  pinned, collapsed, createdAt, updatedAt,
+}
+link = {
+  id,                 // 'branch:<fromId>:<toId>' or 'opposition:<a>:<b>'
+  kind,               // 'branch' (fromId=parent, toId=child) | 'opposition'
+  fromId, toId,       // opposition endpoints stored in sorted order
+  tieNote,            // free text describing the tie, '' when unset
+}
+```
+
+Rules:
+
+- IDs are prefixed UUIDs (`space-…`, `note-…`, `op-…`, `device-…`)
+  minted by `TrellisModel.newId(prefix)`. Never reuse a note id;
+  tombstones are forever within a space. Wire/imported ids may
+  collide with `Object.prototype` members (`toString`, `__proto__`);
+  they are ordinary ids — map access goes through
+  `TrellisModel.hasOwn`/`setOwn`, never bare indexing truthiness.
+- Parents/children are derived from links (`parentsOf` /
+  `childrenOf`), never stored on the note.
+- Deleting a note tombstones it, drops incident links, and re-parents
+  each branch child onto every branch parent of the deleted note
+  (skipping self/cycle/duplicate edges; a pre-existing
+  parent→child link keeps its `tieNote`). Opposition links just go.
+- `normalizeSpace(raw)` repairs anything loaded from disk or wire:
+  coerces fields, drops duplicate/self/dangling/tombstoned links and
+  tombstoned notes, clears a dangling `rootId`, never throws.
+  `validateSpace(space)` returns problem strings; empty = well-formed.
+- Traversals are iterative; deep trees must not overflow the stack.
+
+## Op log (contract v1)
+
+Every edit is an op. Locally it applies optimistically and queues in
+the outbox; the server assigns a monotonic per-space `seq` (total
+order = conflict arbiter); other devices pull by cursor and apply
+idempotently in seq order. Subscriptions, when they exist, are an
+optimization only — cursor pull is the correctness path.
+
+```js
+op = {
+  v: 1, opId, spaceId, deviceId, actorId /* user id | null */,
+  hlc: { wall /* ms */, counter, deviceId },
+  type, payload, clientTs,
+  seq,                // present only after server assignment
+}
+```
+
+| Type | Payload |
+| --- | --- |
+| `note.create` | `{ noteId, title?, body?, x?, y?, color?, pinned?, collapsed?, createdAt? }` |
+| `note.setTitle` / `note.setBody` | `{ noteId, title }` / `{ noteId, body }` |
+| `note.move` | `{ noteId, x, y }` |
+| `note.setColor` | `{ noteId, color }` (colour name or `null`) |
+| `note.setPinned` / `note.setCollapsed` | `{ noteId, pinned }` / `{ noteId, collapsed }` |
+| `note.delete` | `{ noteId }` |
+| `edge.add` | `{ kind, fromId, toId, tieNote? }` |
+| `edge.remove` | `{ kind, fromId, toId }` |
+| `space.rename` | `{ name }` |
+| `space.setRoot` | `{ rootId }` (noteId or `null`) |
+| `space.setTheme` | `{ theme }` (`'light'|'dark'|null`) |
+| `space.setAutoTidy` | `{ autoTidy }` |
+
+Conflict rules (deterministic, in `TrellisOplog.applyOp`):
+
+- Field-level last-writer-wins by application (seq) order.
+- Edits to a tombstoned note are dropped (`reason: 'tombstoned'`);
+  a tombstoned id can never be re-created.
+- A cycle-creating `edge.add` is rejected identically on every
+  client (`reason: 'cycle'`); same seq order ⇒ same rejection.
+- Re-applying any op is a no-op or a same-value write, so replaying
+  a log converges. Unknown op types/versions are rejected, never
+  silently applied — a newer client's op cannot corrupt an older
+  client's space, and `applyRemote` stops the cursor before such an
+  op (below) so an upgraded client re-pulls it. Adding an op type
+  bumps this contract first.
+- Hybrid logical clock: `createClock(deviceId)` with `tick()` /
+  `receive(remoteHlc)`; ordering is wall → counter → deviceId.
+  `formatHlc`/`parseHlc` give a sortable string form.
+- `note.create` `payload.createdAt` is optional; when absent (or
+  non-finite) apply derives `createdAt`/`updatedAt` from
+  `op.hlc.wall`, never from `Date.now()` at apply time, so every
+  device — and the originator when its echo confirms — derives the
+  identical value. All other apply-time timestamps likewise come
+  from `op.hlc.wall`.
+
+Push/pull limits the transport must honour: batch cap 50 ops /
+256KB per push call; pull `limit <= 200` ops per cursor page.
+
+## Storage (contract v1)
+
+IndexedDB database `trellis` v1 is the primary store. localStorage
+holds tiny prefs only (`getPref`/`setPref`, values over 4KiB are
+refused) so space data can never hit the localStorage ceiling — a
+>5MiB space must save and reload, and a test pins that.
+
+| Store | Key | Record |
+| --- | --- | --- |
+| `spaces` | `id` | `{ id, space, baseSpace?, bytes, updatedAt }` |
+| `outbox` | `opId` | op envelope + `queuedAt` (unacked local ops) |
+| `applied` | `opId` | `{ opId, spaceId, seq, appliedAt, op? }` (dedupe/pending) |
+| `cursors` | `spaceId` | `{ spaceId, seq, updatedAt }` |
+| `meta` | `key` | `{ key, value }` (deviceId, …) |
+
+`TrellisStorage.openStore({ indexedDB?, dbName?, localStorage? })`
+resolves to a store with:
+
+- Spaces: `putSpace(space)` (initial/snapshot write; resets the
+  confirmed base to the given space — edits go through `localEdit`,
+  never `putSpace`), `getSpace(id) → space|null`,
+  `listSpaces() → [{ id, name, bytes, noteCount, updatedAt }]`
+  (newest first), `deleteSpace(id)` (local copy + its
+  outbox/cursor/applied rows; never implies server deletion).
+- Outbox: `enqueueOp(op)`, `listOutbox(spaceId?, limit?)`
+  (HLC order, oldest first), `ackOps(opIds)`.
+- Cursor: `getCursor(spaceId)`, `setCursor(spaceId, seq, force?)`
+  (monotonic; `force` only for snapshot restore).
+- `hasApplied(opId)` (pending local ops count as applied),
+  `getMeta/setMeta`, `deviceId()` (stable, minted once in a single
+  readwrite transaction so concurrent callers/tabs agree),
+  `getPref/setPref`, `estimate()` (quota readout or `null`),
+  `close()`.
+
+The two edit paths are single IndexedDB transactions, so a crash
+cannot leave a half-applied edit. Convergence model: the stored
+`space` is the optimistic view. While local ops are unconfirmed the
+record also carries `baseSpace` (last seq-confirmed state; omitted
+when nothing is pending, so steady state stores one copy), and each
+pending op's envelope is kept in its `applied` row (`seq: null`,
+`op`) until its echo arrives — acking the outbox does not end
+pending.
+
+- `localEdit(op)` — apply optimistically to the view + enqueue in
+  outbox + mark pending, atomically. The space must already exist
+  (`putSpace` first). Returns `{ applied, reason, space }`. A
+  locally rejected op (missing/tombstoned note, cycle, duplicate)
+  is neither queued nor marked and the rejection is returned to the
+  caller: the originator judged it against optimistic state, not
+  its eventual seq position, so queueing it could diverge.
+- `applyRemote(spaceId, ops)` — apply ops to the confirmed base in
+  contiguous `seq` order starting at `cursor + 1` (server seqs
+  start at 1), then rebase still-pending local ops (HLC order) on
+  top for the view. Own echoes are pending ops confirmed against
+  the base at their seq position — never skipped as duplicates —
+  so LWW follows seq order on the originator exactly as elsewhere.
+  Returns `{ results, cursor, space, gap }`. Cursor discipline:
+  only an op for this space occupying the next seq position
+  advances the cursor, applied or deterministically rejected there
+  (cycle/tombstoned/missing-note/duplicate opId). Wrong-space and
+  seq-less ops are reported (`wrong-space`/`invalid`), never
+  marked, never advance, never block. An invalid op (unknown
+  type/version) at the next seq blocks: unmarked, cursor stops
+  before it, later ops in the batch are `deferred`. A seq jump
+  returns `gap: { expectedSeq, receivedSeq }` and applies/marks
+  nothing at or past it; the transport re-pulls from the cursor.
+  Ops at or below the cursor are `duplicate` no-ops.
+
+Snapshot-restore guard (contract, for whoever implements restore):
+a snapshot restore / forced `setCursor` must not jump the cursor
+over unconfirmed pending local ops. An own echo arriving at
+`seq <= cursor` is treated as a `duplicate` no-op, so jumping past
+a pending op's eventual seq would drop its confirmation: the op
+would stay pending forever (or be lost when the snapshot base
+replaces the view) instead of confirming against the base at its
+seq position. Restore must first confirm, replay, or explicitly
+discard pending ops, and only then move the cursor. This is a
+contract guard only; apply order is unchanged.
+
+Known limits: `applied` rows are not pruned yet (prune below a
+snapshot seq when compaction lands); `listOutbox`/`applyRemote` scan
+their stores in memory, fine at hackathon scale, revisit with
+indexes if op counts grow. While local ops are pending a space is
+stored twice (view + base). The fake IndexedDB serializes
+transactions, rolls back on abort and rejects requests on inactive
+transactions, but browser quota/durability behaviour is still not
+covered headlessly and needs an owner playtest in a real browser.
+
+## Auth table (placeholder until backend lane G)
+
+Signed-out is a fully local app; sign-in is opt-in sync. When the
+backend lands, the rules are: private spaces are owner/member only,
+reached through role-checked server operations (never direct table
+access); public gardens are guest-readable copies in separate public
+tables containing only public-safe fields; admin actions need an
+admin group; no API-key mode in the client bundle. Email sign-in
+only, no SMS. Exact backend generation is an owner decision still
+pending — nothing in lane 0/A depends on it.
+
+## Tests
+
+```sh
+node tests/run-all.cjs
+```
+
+Runs every `tests/*.test.cjs` suite in its own process; lanes add
+suites by dropping in a file. No dependencies. There is no CI on
+this repo yet (workflow files are integrator-owned); until CI lands,
+this command is the check of record and PRs quote its output.
+
+## Recent work
+
+- 2026-12-26 (board #625, lane 0/A): contracts frozen above;
+  `public/js/model.js` (shapes, graph rules, normalize/validate),
+  `public/js/oplog.js` (HLC, op envelope, idempotent apply,
+  deterministic conflicts), `public/js/storage.js` (IndexedDB
+  spaces/outbox/applied/cursors/meta, atomic `localEdit` /
+  `applyRemote`, tiny-prefs cap), headless test harness with
+  model/oplog/storage suites incl. >5MiB save/reload, idempotent
+  replay, outbox/cursor persistence. Fresh implementation from the
+  board #616/#617 specs. UI lane still runs on its stub until it
+  rebases onto these APIs; sync lane H builds transport against the
+  outbox/cursor contract.
+- 2026-12-26 (board #637, Tier B fixes to PR #3): convergence
+  rework — confirmed base + pending-local rebase (echoes confirm at
+  seq position, ack does not end pending), locally rejected ops no
+  longer queued/marked, contiguous-cursor discipline (wrong-space/
+  seq-less/invalid/gap ops never advance or get marked; invalid at
+  next seq blocks, gaps reported for re-pull), `deleteNote`
+  re-parenting preserves `tieNote`, single-transaction `deviceId`
+  mint, prototype-colliding ids handled via `hasOwn`/`setOwn`,
+  duplicate opId in a batch applied once, fake IndexedDB now
+  serializes transactions and rolls back on abort. Contract changes
+  for lanes H/UI: echo result is the seq-position outcome (not
+  `duplicate`), `applyRemote` returns `gap` and `deferred`/`gap`
+  result reasons (re-pull from cursor), `localEdit` rejections must
+  be surfaced to the user since the op never enters the log.
+- 2026-12-26 (board #658, Tier B advisory #644 on PR #3):
+  `note.create` without `payload.createdAt` now derives
+  `createdAt`/`updatedAt` from `op.hlc.wall` in `applyOp` instead
+  of `Date.now()` at apply time (devices diverged; originator value
+  shifted on echo); regression test applies the same create op at
+  two wall times. Also documented the snapshot-restore guard
+  above: restore/forced `setCursor` must not jump over unconfirmed
+  pending ops. No payload/contract shape change (`createdAt`
+  stays optional).
