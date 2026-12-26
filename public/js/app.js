@@ -88,6 +88,9 @@
   // focus when the save completes and renderSpace runs.
   // Capture the focused field before replacing the cards and
   // restore draft, focus and selection on its replacement.
+  // A restored unsaved draft is committed on blur (see
+  // restoreFocusedNoteField), since native change does not
+  // fire for a programmatic value set before focus.
   function captureFocusedNoteField() {
     var active = document.activeElement;
     if (!active || !els.notes.contains(active)) return null;
@@ -111,7 +114,39 @@
       var node = stack.pop();
       if (node.dataset && node.dataset.noteId === draft.noteId &&
           node.dataset.field === draft.field) {
+        var rendered = node.value;
         node.value = draft.value;
+        if (draft.value !== rendered) {
+          // The draft was restored programmatically, before
+          // focus, so native change will not fire on blur if
+          // the user types nothing further — the restored
+          // draft would never persist. Track it and commit on
+          // blur unless a native change (further typing, or
+          // Enter) already committed this field. Capture the
+          // space now: blur may race a space switch.
+          var spaceId = currentSpaceId;
+          var committed = false;
+          node.addEventListener('change', function () {
+            committed = true;
+          });
+          node.addEventListener('blur', function () {
+            if (committed || node.value !== draft.value) return;
+            committed = true;
+            if (draft.field === 'title') {
+              edit(
+                'note.setTitle',
+                { noteId: draft.noteId, title: draft.value },
+                spaceId
+              );
+            } else {
+              edit(
+                'note.setBody',
+                { noteId: draft.noteId, body: draft.value },
+                spaceId
+              );
+            }
+          });
+        }
         node.focus();
         if (typeof node.setSelectionRange === 'function' &&
             typeof draft.selectionStart === 'number') {
@@ -208,14 +243,19 @@
     var branch = el('button', 'Branch');
     branch.type = 'button';
     branch.addEventListener('click', function () {
+      // Capture the originating space: edit() otherwise reads
+      // currentSpaceId at call time, so switching spaces while
+      // note.create is pending would send edge.add to the new
+      // space, where its endpoints do not exist.
+      var spaceId = currentSpaceId;
       var childId = Model.newId('note');
       edit('note.create', {
         noteId: childId, title: '', body: '',
         x: note.x + 250, y: note.y + 90,
-      }).then(function () {
+      }, spaceId).then(function () {
         return edit('edge.add', {
           kind: 'branch', fromId: note.id, toId: childId,
-        });
+        }, spaceId);
       });
     });
     var remove = el('button', 'Delete');

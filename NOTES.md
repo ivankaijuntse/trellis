@@ -404,3 +404,19 @@ this command is the check of record and PRs quote its output.
   deny-all GraphQL models and no `allow.owner()` without
   `identityClaim('sub')` were reintroduced, and no guest/API-key
   mode exists.
+- 2026-12-26 (board #702, Codex P2s on PR #7 head `6ed2cc6`):
+  branch updated onto main `7727d8c` (PR #9 salvage) via merge
+  commit, no force-push; NOTES.md conflict resolved keeping
+  both sides, amplify/package files identical to main.
+  `restoreFocusedNoteField` in `public/js/app.js` now tracks a
+  restored unsaved draft and commits it on blur (native
+  `change` does not fire for a value set programmatically
+  before focus, so the draft vanished on the next render);
+  a native change from further typing suppresses the blur
+  commit, so it saves exactly once, into the space captured
+  at restore. The Branch handler captures its originating
+  `spaceId` and passes it to both `note.create` and the
+  chained `edge.add`, so switching spaces mid-create cannot
+  send the edge to the new space. Regression checks in
+  `tests/app.test.cjs` (5 checks; blur-persist and branch
+  space-capture fail on the pre-fix shell).

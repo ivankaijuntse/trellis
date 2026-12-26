@@ -7,7 +7,13 @@
  *  1. switching spaces while an edit is in flight must not
  *     install/render the old space under the new selection;
  *  2. a completed edit's re-render must preserve a focused note
- *     field's uncommitted draft, focus and selection.
+ *     field's uncommitted draft, focus and selection;
+ *  3. a restored draft must eventually persist on blur even
+ *     with no further typing (board #702: programmatic restore
+ *     means native change never fires for it);
+ *  4. Branch must capture its originating space, so switching
+ *     spaces while note.create is pending cannot send the
+ *     edge.add to the new space (board #702).
  */
 const assert = require('node:assert');
 const fs = require('node:fs');
@@ -157,11 +163,17 @@ async function boot() {
       (node) => node.dataset.noteId === noteId && node.dataset.field === name
     );
   }
+  function button(text) {
+    return walk(byId.notes, []).find(
+      (node) => node.tagName === 'BUTTON' && node.textContent === text
+    );
+  }
   return {
     byId,
     document,
     ops,
     field,
+    button,
     spaces,
     resolveEdit: (result) => resolveEdit(result),
   };
@@ -225,6 +237,100 @@ async function main() {
       assert.strictEqual(app.byId['space-name'].value, 'Two');
       assert.strictEqual(app.field('n2', 'title').value, 'Beta');
       assert.strictEqual(app.field('n1', 'title'), undefined);
+    }
+  );
+
+  await check(
+    'app: restored draft persists on blur with no further typing',
+    async () => {
+      const app = await boot();
+      const title = app.field('n1', 'title');
+      title.value = 'Alpha edited';
+      title.fire('change');
+      const body = app.field('n1', 'body');
+      body.value = 'uncommitted draft';
+      body.focus();
+
+      const saved = structuredClone(app.spaces.s1);
+      saved.notes.n1.title = 'Alpha edited';
+      app.resolveEdit({ applied: true, space: saved });
+      await flush();
+
+      const newBody = app.field('n1', 'body');
+      assert.strictEqual(newBody.value, 'uncommitted draft');
+      assert.strictEqual(app.ops.length, 1, 'restore alone saves nothing');
+
+      // Blur without typing: native change would not fire for
+      // the programmatically restored value, so the shell must
+      // commit the restored draft itself.
+      newBody.fire('blur');
+      await flush();
+      assert.strictEqual(app.ops.length, 2);
+      assert.strictEqual(app.ops[1].type, 'note.setBody');
+      assert.strictEqual(app.ops[1].spaceId, 's1');
+      assert.strictEqual(app.ops[1].payload.noteId, 'n1');
+      assert.strictEqual(app.ops[1].payload.body, 'uncommitted draft');
+    }
+  );
+
+  await check(
+    'app: typing after a restore commits once, via native change',
+    async () => {
+      const app = await boot();
+      const title = app.field('n1', 'title');
+      title.value = 'Alpha edited';
+      title.fire('change');
+      const body = app.field('n1', 'body');
+      body.value = 'uncommitted draft';
+      body.focus();
+
+      const saved = structuredClone(app.spaces.s1);
+      saved.notes.n1.title = 'Alpha edited';
+      app.resolveEdit({ applied: true, space: saved });
+      await flush();
+
+      const newBody = app.field('n1', 'body');
+      newBody.value = 'uncommitted draft, continued';
+      newBody.fire('change');
+      newBody.fire('blur');
+      await flush();
+      assert.strictEqual(app.ops.length, 2, 'no double commit on blur');
+      assert.strictEqual(app.ops[1].payload.body, 'uncommitted draft, continued');
+    }
+  );
+
+  await check(
+    'app: Branch edge lands in the originating space after a switch',
+    async () => {
+      const app = await boot();
+      app.button('Branch').fire('click');
+      assert.strictEqual(app.ops.length, 1);
+      assert.strictEqual(app.ops[0].type, 'note.create');
+      assert.strictEqual(app.ops[0].spaceId, 's1');
+
+      // Switch spaces while note.create is still pending.
+      const buttons = app.byId.spaces.children.map((li) => li.children[0]);
+      buttons[1].fire('click');
+      await flush();
+      assert.strictEqual(app.byId['space-name'].value, 'Two');
+
+      const saved = structuredClone(app.spaces.s1);
+      saved.notes['note-new'] = {
+        id: 'note-new', title: '', body: '', x: 250, y: 90,
+      };
+      app.resolveEdit({ applied: true, space: saved });
+      await flush();
+
+      assert.strictEqual(app.ops.length, 2);
+      assert.strictEqual(app.ops[1].type, 'edge.add');
+      assert.strictEqual(
+        app.ops[1].spaceId,
+        's1',
+        'edge.add must not follow the space switch'
+      );
+      assert.strictEqual(app.ops[1].payload.kind, 'branch');
+      assert.strictEqual(app.ops[1].payload.fromId, 'n1');
+      assert.strictEqual(app.ops[1].payload.toId, 'note-new');
     }
   );
 
