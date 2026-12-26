@@ -523,6 +523,7 @@
     return {
       currentUser: function () {
         if (!session || !session.email) return Promise.resolve(null);
+        var checked = session;
         return getIdToken().then(
           function () {
             return session ? { email: session.email } : null;
@@ -532,10 +533,12 @@
             // resumes when the network returns. Only an auth
             // rejection clears it. A sign-out that raced the
             // refresh already cleared it; stay signed out.
-            if (err && err.code === 'OFFLINE' && session) {
+            if (err && err.code === 'OFFLINE' && session === checked) {
               return { email: session.email };
             }
-            if (session) writeSession(null);
+            // Only clear the session we checked; a fresh sign-in
+            // that raced us is not ours to clear.
+            if (session === checked) writeSession(null);
             return null;
           }
         );
