@@ -154,7 +154,7 @@ const schema = a
   });
 // No schema-level authorization (board #660): every model and
 // operation above carries its own rule, and a schema-wide
-// allow.authenticated() would silently grant the next model
+// an authenticated-wide grant would silently cover the next model
 // added without one.
 
 export type Schema = ClientSchema<typeof schema>;
