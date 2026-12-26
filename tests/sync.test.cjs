@@ -153,7 +153,25 @@ async function main() {
     });
     const flagged = Sync.chunkOps([huge, small]);
     assert.deepStrictEqual(flagged.oversize.map((o) => o.opId), [huge.opId]);
-    assert.strictEqual(flagged.batches[0].length, 1);
+    assert.strictEqual(flagged.batches.length, 0);
+    assert.deepStrictEqual(flagged.blocked.map((o) => o.opId), [small.opId]);
+
+    // Exact-cap accounting: an op whose JSON is exactly the cap
+    // cannot fit in a batch (brackets push it over), and every
+    // emitted batch JSON is within the cap.
+    const exact = makeOp('space-1', 'device-a', 'note.setBody', { noteId: 'note-1', body: '' });
+    const pad = Sync.MAX_BATCH_BYTES - JSON.stringify(exact).length;
+    exact.payload.body = 'x'.repeat(pad);
+    assert.strictEqual(JSON.stringify(exact).length, Sync.MAX_BATCH_BYTES);
+    const exactChunked = Sync.chunkOps([exact]);
+    assert.deepStrictEqual(exactChunked.oversize.map((o) => o.opId), [exact.opId]);
+    const fits = makeOp('space-1', 'device-a', 'note.setBody', { noteId: 'note-1', body: '' });
+    fits.payload.body = 'x'.repeat(Sync.MAX_BATCH_BYTES - 2 - JSON.stringify(fits).length);
+    const fitsChunked = Sync.chunkOps([fits, small]);
+    for (const batch of fitsChunked.batches) {
+      assert.ok(JSON.stringify(batch).length <= Sync.MAX_BATCH_BYTES);
+    }
+    assert.strictEqual(fitsChunked.batches.length, 2);
   });
 
   await check('offline queue makes no transport calls, drains on reconnect', async () => {
@@ -287,7 +305,7 @@ async function main() {
     unsubscribe();
   });
 
-  await check('oversize op stays queued and is surfaced, rest still syncs', async () => {
+  await check('oversize op blocks queue head-of-line, later ops do not jump order', async () => {
     const transport = Sync.createMockTransport();
     const store = makeStore();
     const client = makeClient(store, transport);
@@ -300,8 +318,8 @@ async function main() {
     const summary = await client.syncSpace('space-1');
     assert.strictEqual(summary.state, 'error');
     assert.deepStrictEqual(summary.oversize, [huge.opId]);
-    assert.strictEqual(summary.pushed, 1);
-    assert.strictEqual(summary.pending, 1);
+    assert.strictEqual(summary.pushed, 0);
+    assert.strictEqual(summary.pending, 2);
     assert.match(client.status('space-1').lastError, /oversize/);
   });
 
@@ -381,6 +399,133 @@ async function main() {
     assert.match(denied.error, /did not match/);
     assert.doesNotMatch(denied.error, /raw provider/);
   });
+
+  await check('ack validation: duplicate/unknown ids cannot mask partial ack', async () => {
+    const store = makeStore();
+    const a = makeOp('space-1', 'device-a', 'note.create', { noteId: 'note-1', title: 'A' });
+    const b = makeOp('space-1', 'device-a', 'note.create', { noteId: 'note-2', title: 'B' });
+    await store.localEdit(a);
+    await store.localEdit(b);
+    const lying = {
+      appendOps: () =>
+        Promise.resolve({
+          results: [
+            { opId: a.opId, seq: 1 },
+            { opId: a.opId, seq: 1 },
+            { opId: 'op-unknown', seq: 2 },
+          ],
+          headSeq: 2,
+        }),
+      opsSince: () => Promise.resolve({ ops: [], headSeq: 0 }),
+    };
+    const summary = await makeClient(store, lying).syncSpace('space-1');
+    assert.strictEqual(summary.state, 'error');
+    assert.strictEqual(summary.error.code, 'BAD_ACK');
+    assert.strictEqual(summary.pushed, 1);
+    assert.strictEqual(summary.pending, 1); // b stays queued
+  });
+
+  await check('cursor validation: seq jump and empty-page-vs-headSeq rejected', async () => {
+    const store = makeStore();
+    const jump = {
+      appendOps: () => Promise.resolve({ results: [], headSeq: 10 }),
+      opsSince: () =>
+        Promise.resolve({
+          ops: [Object.assign(makeOp('space-1', 'device-b', 'space.rename', { name: 'x' }), { seq: 10 })],
+          headSeq: 10,
+        }),
+    };
+    const s1 = await makeClient(store, jump).syncSpace('space-1');
+    assert.strictEqual(s1.state, 'error');
+    assert.strictEqual(s1.error.code, 'CURSOR_GAP');
+    assert.strictEqual(await store.getCursor('space-1'), 0);
+
+    const empty = {
+      appendOps: () => Promise.resolve({ results: [], headSeq: 5 }),
+      opsSince: () => Promise.resolve({ ops: [], headSeq: 5 }),
+    };
+    const s2 = await makeClient(store, empty).syncSpace('space-1');
+    assert.strictEqual(s2.state, 'error');
+    assert.strictEqual(s2.error.code, 'CURSOR_GAP');
+  });
+
+  await check('syncWithRetry does not retry protocol errors', async () => {
+    const store = makeStore();
+    await store.localEdit(makeOp('space-1', 'device-a', 'note.create', { noteId: 'note-1', title: 'A' }));
+    let calls = 0;
+    const partial = {
+      appendOps: () => {
+        calls += 1;
+        return Promise.resolve({ results: [], headSeq: 0 });
+      },
+      opsSince: () => Promise.resolve({ ops: [], headSeq: 0 }),
+    };
+    const summary = await makeClient(store, partial).syncWithRetry('space-1', 4);
+    assert.strictEqual(summary.error.code, 'PARTIAL_ACK');
+    assert.strictEqual(calls, 1);
+  });
+
+  await check('concurrent syncSpace coalesces to at most two runs', async () => {
+    const transport = Sync.createMockTransport();
+    const store = makeStore();
+    const client = makeClient(store, transport);
+    await Promise.all([
+      client.syncSpace('space-1'),
+      client.syncSpace('space-1'),
+      client.syncSpace('space-1'),
+      client.syncSpace('space-1'),
+    ]);
+    assert.ok(transport.calls.opsSince <= 2, 'pull runs: ' + transport.calls.opsSince);
+  });
+
+  await check('auth races: signOut during busy signIn wins, restore cannot clobber, double-submit guarded', async () => {
+    let resolveSignIn;
+    let signInCalls = 0;
+    const slowAuth = {
+      currentUser: () => Promise.resolve(null),
+      signIn: (email) => {
+        signInCalls += 1;
+        return new Promise((resolve) => {
+          resolveSignIn = () => resolve({ email });
+        });
+      },
+      signUp: (email) => Promise.resolve({ email }),
+      confirmSignUp: (email) => Promise.resolve({ email }),
+      signOut: () => Promise.resolve(),
+    };
+    const c = Auth.createAuthController({ auth: slowAuth });
+    const pending = c.signIn('a@b.co', 'long-enough');
+    assert.strictEqual(c.getState().state, 'busy');
+    const dup = await c.signIn('a@b.co', 'long-enough');
+    assert.strictEqual(dup.state, 'busy');
+    assert.strictEqual(signInCalls, 1);
+    await c.signOut();
+    assert.strictEqual(c.getState().state, 'signed-out');
+    resolveSignIn();
+    const settled = await pending;
+    assert.strictEqual(settled.state, 'signed-out');
+    assert.strictEqual(c.getState().state, 'signed-out');
+    assert.strictEqual(c.getState().email, null);
+
+    // restore() started before signIn must not overwrite signed-in.
+    let resolveRestore;
+    const c2 = Auth.createAuthController({
+      auth: Object.assign({}, slowAuth, {
+        currentUser: () =>
+          new Promise((resolve) => {
+            resolveRestore = () => resolve(null);
+          }),
+        signIn: (email) => Promise.resolve({ email }),
+      }),
+    });
+    const restoring = c2.restore();
+    await c2.signIn('a@b.co', 'long-enough');
+    assert.strictEqual(c2.getState().state, 'signed-in');
+    resolveRestore();
+    await restoring;
+    assert.strictEqual(c2.getState().state, 'signed-in');
+  });
+
 
   console.log('\nsync: ' + checks + ' checks passed');
 }

@@ -83,35 +83,47 @@
   }
 
   /*
-   * Split queued ops into push batches honouring both caps. Order is
-   * preserved (outbox order is HLC order). A single op larger than
-   * the byte cap can never be pushed as-is; it is reported in
-   * `oversize` instead of silently blocking or truncating the queue
-   * behind it, and stays in the outbox for the caller to surface.
+   * Split queued ops into push batches honouring both caps, with
+   * exact JSON byte accounting (brackets and commas included, so a
+   * batch at the cap is never over it). Order is preserved (outbox
+   * order is HLC order).
+   *
+   * An op that alone exceeds the byte cap can never be pushed
+   * as-is. It blocks the queue head-of-line (contract decision,
+   * board #645): later ops are NOT pushed past it, because seq
+   * order must match local HLC order for last-writer-wins to mean
+   * the same thing on every device. The oversize op and everything
+   * behind it stay in the outbox; the caller surfaces the blockage
+   * so the user can shrink the offending edit.
    */
   function chunkOps(ops, maxOps, maxBytes) {
     maxOps = maxOps || MAX_BATCH_OPS;
     maxBytes = maxBytes || MAX_BATCH_BYTES;
     var batches = [];
     var oversize = [];
+    var blocked = [];
     var batch = [];
-    var bytes = 2; // "[]"
-    ops.forEach(function (op) {
-      var size = opBytes(op) + 1; // comma
-      if (size - 1 > maxBytes) {
+    var batchOpBytes = 0;
+    for (var i = 0; i < ops.length; i += 1) {
+      var op = ops[i];
+      var size = opBytes(op);
+      if (size + 2 > maxBytes) {
         oversize.push(op);
-        return;
+        blocked = ops.slice(i + 1);
+        break;
       }
-      if (batch.length && (batch.length >= maxOps || bytes + size > maxBytes)) {
+      // JSON array total: brackets + op bytes + commas between ops.
+      var total = 2 + batchOpBytes + size + batch.length;
+      if (batch.length && (batch.length >= maxOps || total > maxBytes)) {
         batches.push(batch);
         batch = [];
-        bytes = 2;
+        batchOpBytes = 0;
       }
       batch.push(op);
-      bytes += size;
-    });
+      batchOpBytes += size;
+    }
     if (batch.length) batches.push(batch);
-    return { batches: batches, oversize: oversize };
+    return { batches: batches, oversize: oversize, blocked: blocked };
   }
 
   function clone(value) {
@@ -267,6 +279,7 @@
 
     var online = true;
     var inflight = {}; // spaceId -> Promise (coalesces concurrent syncs)
+    var queued = {}; // spaceId -> shared follow-up Promise
     var knownSpaces = {}; // spaceId -> true
     var subscriptions = {}; // spaceId -> unsubscribe
     var statuses = {}; // spaceId -> last status snapshot
@@ -302,18 +315,40 @@
         chunked.batches.forEach(function (batch) {
           chain = chain.then(function () {
             return transport.appendOps(spaceId, batch).then(function (ack) {
-              var acked = (ack.results || []).map(function (r) {
-                return r.opId;
+              // Never trust the ack blindly: duplicates or unknown
+              // ids must not mask a partial ack. Only unique ids
+              // that were actually in this batch are acked locally;
+              // anything else is a protocol error and the unacked
+              // remainder stays queued for the next sync.
+              var batchIds = {};
+              batch.forEach(function (op) {
+                batchIds[op.opId] = true;
+              });
+              var seen = {};
+              var acked = [];
+              var deduped = 0;
+              var invalid = 0;
+              (ack.results || []).forEach(function (r) {
+                if (!r || !batchIds[r.opId] || seen[r.opId]) {
+                  invalid += 1;
+                  return;
+                }
+                seen[r.opId] = true;
+                acked.push(r.opId);
+                if (r.deduped) deduped += 1;
               });
               summary.pushed += acked.length;
-              summary.deduped += (ack.results || []).filter(function (r) {
-                return r.deduped;
-              }).length;
+              summary.deduped += deduped;
               return store.ackOps(acked).then(function () {
+                if (invalid > 0) {
+                  throw codedError(
+                    'BAD_ACK',
+                    'appendOps ack contained ' +
+                      invalid +
+                      ' duplicate/unknown opId(s)'
+                  );
+                }
                 if (acked.length < batch.length) {
-                  // Server accepted only part of the batch: the rest
-                  // stays queued. Stop rather than spin; the next
-                  // sync retries from the outbox.
                   throw codedError(
                     'PARTIAL_ACK',
                     'appendOps acked ' +
@@ -338,18 +373,49 @@
             .opsSince(spaceId, cursor, MAX_PULL_LIMIT)
             .then(function (result) {
               var ops = result.ops || [];
-              if (!ops.length) return null;
+              if (!ops.length) {
+                if (result.headSeq > cursor) {
+                  // Server claims ops exist past the cursor but
+                  // sent none: trusting this as idle would silently
+                  // strand the client behind head.
+                  throw codedError(
+                    'CURSOR_GAP',
+                    'opsSince returned no ops but headSeq ' +
+                      result.headSeq +
+                      ' > cursor ' +
+                      cursor
+                  );
+                }
+                return null;
+              }
+              // Pages must be contiguous from cursor+1: a jump
+              // would skip ops forever once the cursor advances.
+              for (var i = 0; i < ops.length; i += 1) {
+                if (ops[i].seq !== cursor + 1 + i) {
+                  throw codedError(
+                    'CURSOR_GAP',
+                    'opsSince page not contiguous: expected seq ' +
+                      (cursor + 1 + i) +
+                      ', got ' +
+                      ops[i].seq
+                  );
+                }
+              }
               return store.applyRemote(spaceId, ops).then(function (applied) {
                 summary.pulled += ops.length;
                 var nextCursor =
                   applied && typeof applied.cursor === 'number'
                     ? applied.cursor
                     : ops[ops.length - 1].seq;
-                if (nextCursor <= cursor) {
-                  // No progress: applying again would loop forever.
+                if (nextCursor !== ops[ops.length - 1].seq) {
+                  // No progress (or a jump): applying again would
+                  // loop forever or skip ops.
                   throw codedError(
                     'CURSOR_STUCK',
-                    'applyRemote did not advance cursor past ' + cursor
+                    'applyRemote cursor ' +
+                      nextCursor +
+                      ' != last applied seq ' +
+                      ops[ops.length - 1].seq
                   );
                 }
                 summary.cursor = nextCursor;
@@ -437,14 +503,20 @@
         });
     }
 
-    // Concurrent calls for one space share a single run; a call that
-    // arrives mid-run schedules one follow-up so edits queued during
-    // the run are not left waiting for the next trigger.
+    // Concurrent calls for one space coalesce: they share the
+    // in-flight run, and at most one follow-up run is queued behind
+    // it (shared by every caller who arrived mid-run) so edits
+    // queued during the run are not left waiting for the next
+    // trigger. N concurrent callers cause at most 2 runs.
     function syncSpace(spaceId) {
       if (inflight[spaceId]) {
-        return inflight[spaceId].then(function () {
-          return syncSpace(spaceId);
-        });
+        if (!queued[spaceId]) {
+          queued[spaceId] = inflight[spaceId].then(function () {
+            delete queued[spaceId];
+            return syncSpace(spaceId);
+          });
+        }
+        return queued[spaceId];
       }
       var run = runSync(spaceId).then(
         function (summary) {
@@ -468,18 +540,28 @@
       );
     }
 
-    // Retry transient failures with exponential backoff + jitter.
-    // Offline and oversize outcomes are not retried: reconnect (or a
-    // smaller op) is what unblocks them, not time.
+    // Retry transient failures only, with exponential backoff +
+    // jitter. Protocol/validation errors (PARTIAL_ACK, BAD_ACK,
+    // CURSOR_GAP, CURSOR_STUCK, BATCH_TOO_LARGE, ...) and offline /
+    // oversize outcomes are never retried: time does not fix them,
+    // and blind retries would hammer the backend. A transport
+    // marks retryable failures with code TRANSIENT / NETWORK /
+    // TIMEOUT / THROTTLED or err.retryable === true.
     function syncWithRetry(spaceId, maxAttempts) {
       maxAttempts = maxAttempts || 4;
       var attempt = 0;
       function tryOnce() {
         attempt += 1;
         return syncSpace(spaceId).then(function (summary) {
+          var retryable =
+            summary.error &&
+            (summary.error.retryable === true ||
+              ['TRANSIENT', 'NETWORK', 'TIMEOUT', 'THROTTLED'].indexOf(
+                summary.error.code
+              ) !== -1);
           if (
             summary.state !== 'error' ||
-            !summary.error ||
+            !retryable ||
             attempt >= maxAttempts
           ) {
             return summary;

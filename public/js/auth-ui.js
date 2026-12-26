@@ -89,6 +89,14 @@
       error: null,
       mode: 'sign-in',
     };
+    // Generation guard (board #645): every auth operation captures
+    // the current generation; signOut (and each new operation)
+    // bumps it, so a stale async resolution can never overwrite a
+    // newer state — e.g. signOut during a busy signIn stays
+    // signed-out, and a restore() that started before signIn cannot
+    // clobber the signed-in result.
+    var generation = 0;
+    var busy = false;
 
     function emit(patch) {
       snapshot = Object.assign({}, snapshot, patch);
@@ -114,14 +122,27 @@
 
     function run(work) {
       var before = snapshot.state;
+      generation += 1;
+      var gen = generation;
+      busy = true;
       emit({ state: 'busy', error: null });
-      return work().catch(function (err) {
-        emit({
+      function settle(patch) {
+        if (gen !== generation) return Object.assign({}, snapshot);
+        busy = false;
+        return emit(patch);
+      }
+      return work(settle).catch(function (err) {
+        return settle({
           state: before === 'confirm' ? 'confirm' : 'signed-out',
           error: friendlyError(err),
         });
-        return Object.assign({}, snapshot);
       });
+    }
+
+    function guarded() {
+      // Double-submit / overlapping operations are ignored while
+      // one is in flight (signOut is the exception: always allowed).
+      return busy ? Promise.resolve(Object.assign({}, snapshot)) : null;
     }
 
     return {
@@ -135,25 +156,32 @@
         });
       },
       restore: function () {
+        var blocked = guarded();
+        if (blocked) return blocked;
+        var gen = generation;
         return auth
           .currentUser()
           .then(function (user) {
+            if (gen !== generation) return Object.assign({}, snapshot);
             if (user && user.email) {
               return emit({ state: 'signed-in', email: user.email, error: null });
             }
             return emit({ state: 'signed-out', email: null });
           })
           .catch(function () {
+            if (gen !== generation) return Object.assign({}, snapshot);
             return emit({ state: 'signed-out', email: null });
           });
       },
       signIn: function (email, password) {
+        var blocked = guarded();
+        if (blocked) return blocked;
         var problem = validateEmail(email) || validatePassword(password);
         if (problem) return Promise.resolve(emit({ error: problem }));
         var clean = email.trim();
-        return run(function () {
+        return run(function (settle) {
           return auth.signIn(clean, password).then(function (user) {
-            return emit({
+            return settle({
               state: 'signed-in',
               email: (user && user.email) || clean,
               error: null,
@@ -162,15 +190,17 @@
         });
       },
       signUp: function (email, password) {
+        var blocked = guarded();
+        if (blocked) return blocked;
         var problem = validateEmail(email) || validatePassword(password);
         if (problem) return Promise.resolve(emit({ error: problem }));
         var clean = email.trim();
-        return run(function () {
+        return run(function (settle) {
           return auth.signUp(clean, password).then(function (result) {
             if (result && result.needsConfirm) {
-              return emit({ state: 'confirm', email: clean, error: null });
+              return settle({ state: 'confirm', email: clean, error: null });
             }
-            return emit({
+            return settle({
               state: 'signed-in',
               email: (result && result.email) || clean,
               error: null,
@@ -179,15 +209,17 @@
         });
       },
       confirmSignUp: function (code) {
+        var blocked = guarded();
+        if (blocked) return blocked;
         if (!code || !String(code).trim()) {
           return Promise.resolve(emit({ error: 'Enter the confirmation code.' }));
         }
         var email = snapshot.email;
-        return run(function () {
+        return run(function (settle) {
           return auth
             .confirmSignUp(email, String(code).trim())
             .then(function (user) {
-              return emit({
+              return settle({
                 state: 'signed-in',
                 email: (user && user.email) || email,
                 error: null,
@@ -196,6 +228,8 @@
         });
       },
       signOut: function () {
+        generation += 1;
+        busy = false;
         return auth
           .signOut()
           .catch(function () {})
@@ -218,7 +252,16 @@
     if (!element || typeof document === 'undefined') {
       throw codedError('BAD_CONFIG', 'mountAuthShell needs a DOM element');
     }
-    var controller = options.controller || createAuthController(options);
+    var controller =
+      options.controller ||
+      createAuthController(
+        Object.assign({}, options, {
+          onChange: function (state) {
+            render(state);
+            if (options.onChange) options.onChange(state);
+          },
+        })
+      );
     var doc = element.ownerDocument || document;
 
     function el(tag, text) {
@@ -246,7 +289,12 @@
       if (state.error) status.textContent = state.error;
       box.appendChild(status);
 
-      if (state.state === 'signed-in') {
+      if (state.state === 'busy') {
+        var working = el('button', 'Working…');
+        working.type = 'button';
+        working.disabled = true;
+        box.appendChild(working);
+      } else if (state.state === 'signed-in') {
         box.appendChild(el('p', 'Syncing as ' + state.email));
         var out = el('button', 'Sign out');
         out.type = 'button';
@@ -338,6 +386,10 @@
         var original = controller[name].bind(controller);
         controller[name] = function () {
           var result = original.apply(null, arguments);
+          // Render synchronously so the busy/disabled state is
+          // visible while the operation is in flight, not only
+          // after it settles.
+          render(controller.getState());
           if (result && typeof result.then === 'function') {
             return result.then(function (state) {
               render(state);
