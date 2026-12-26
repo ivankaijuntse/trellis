@@ -478,11 +478,25 @@
         return Promise.reject(codedError('SIGNED_OUT', 'No session to refresh.'));
       }
       var email = session.email;
+      var refreshToken = session.refreshToken;
       return call('InitiateAuth', {
         AuthFlow: 'REFRESH_TOKEN_AUTH',
         ClientId: config.clientId,
-        AuthParameters: { REFRESH_TOKEN: session.refreshToken },
+        AuthParameters: { REFRESH_TOKEN: refreshToken },
       }).then(function (data) {
+        // Sign-out (or a fresh sign-in) while the refresh was in
+        // flight wins: a late completion must not saveAuthResult
+        // over the newer session state and resurrect a signed-out
+        // session. Identity is the refresh token captured above;
+        // a concurrent refresh of the same session keeps it, so
+        // duplicate refreshes still complete idempotently.
+        if (
+          !session ||
+          session.email !== email ||
+          session.refreshToken !== refreshToken
+        ) {
+          throw codedError('SIGNED_OUT', 'Session changed during refresh.');
+        }
         if (!data.AuthenticationResult) {
           throw codedError('SIGNED_OUT', 'Session refresh was refused.');
         }
@@ -499,6 +513,9 @@
         return Promise.resolve(session.idToken);
       }
       return refresh().then(function () {
+        if (!session || !session.idToken) {
+          throw codedError('SIGNED_OUT', 'No session to refresh.');
+        }
         return session.idToken;
       });
     }
@@ -507,15 +524,18 @@
       currentUser: function () {
         if (!session || !session.email) return Promise.resolve(null);
         return getIdToken().then(
-          function () { return { email: session.email }; },
+          function () {
+            return session ? { email: session.email } : null;
+          },
           function (err) {
             // Offline is not signed-out: keep the session so sync
             // resumes when the network returns. Only an auth
-            // rejection clears it.
-            if (err && err.code === 'OFFLINE') {
+            // rejection clears it. A sign-out that raced the
+            // refresh already cleared it; stay signed out.
+            if (err && err.code === 'OFFLINE' && session) {
               return { email: session.email };
             }
-            writeSession(null);
+            if (session) writeSession(null);
             return null;
           }
         );
