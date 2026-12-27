@@ -297,11 +297,50 @@
 
   /* ---------- edits ---------- */
 
+  // Backend ops-core text limits (amplify/functions/shared/
+  // ops-core.mjs): titles and space names cap at 1000 chars,
+  // bodies at 100000, and appendOps validates the whole batch.
+  // Queueing an oversized edit would poison the outbox: every
+  // later batch (including the correction) is rejected too.
+  // Enforce the same limits before an op is created, keep the
+  // oversized text in its field so it can be shortened, and
+  // say why nothing was saved.
+  var MAX_TITLE_CHARS = 1000;
+  var MAX_BODY_CHARS = 100000;
+
+  function oversizedTextField(type, payload) {
+    var fields = [];
+    if (type === 'note.setTitle' || type === 'note.create') {
+      fields.push(['Title', payload.title, MAX_TITLE_CHARS]);
+    }
+    if (type === 'note.setBody' || type === 'note.create') {
+      fields.push(['Body', payload.body, MAX_BODY_CHARS]);
+    }
+    if (type === 'space.rename') {
+      fields.push(['Space name', payload.name, MAX_TITLE_CHARS]);
+    }
+    for (var i = 0; i < fields.length; i += 1) {
+      if (typeof fields[i][1] === 'string' &&
+          fields[i][1].length > fields[i][2]) {
+        return { label: fields[i][0], max: fields[i][2] };
+      }
+    }
+    return null;
+  }
+
   // Every edit is an op: optimistic local apply + outbox queue in
   // one storage transaction, then a sync push when signed in. A
   // locally rejected op never enters the log; say so instead of
   // silently dropping it.
   function edit(type, payload, spaceId) {
+    var oversized = oversizedTextField(type, payload || {});
+    if (oversized) {
+      setStatus(
+        oversized.label + ' is too long (max ' + oversized.max +
+        ' characters); edit not saved. Shorten it and try again.'
+      );
+      return Promise.resolve({ applied: false, reason: 'text-too-long' });
+    }
     var op = Oplog.createOp({
       spaceId: spaceId || currentSpaceId,
       deviceId: deviceId,

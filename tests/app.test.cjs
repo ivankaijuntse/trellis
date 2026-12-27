@@ -17,7 +17,11 @@
  *  5. syncOne's post-sync reload must re-check the selection
  *     inside its async callback, so a space switch completing
  *     while the read is pending is not overwritten by the
- *     stale space (board #704).
+ *     stale space (board #704);
+ *  6. backend text limits (title/space name 1000, body 100000)
+ *     are enforced before an op is queued, so an oversized
+ *     paste cannot poison the outbox and a later valid edit
+ *     still queues (board #706).
  */
 const assert = require('node:assert');
 const fs = require('node:fs');
@@ -415,6 +419,70 @@ async function main() {
       assert.strictEqual(app.byId['space-name'].value, 'Two');
       assert.strictEqual(app.field('n2', 'title').value, 'Beta');
       assert.strictEqual(app.field('n1', 'title'), undefined);
+    }
+  );
+
+  await check(
+    'app: oversized title is not queued; later valid edit still queues',
+    async () => {
+      const app = await boot();
+      const title = app.field('n1', 'title');
+      title.value = 'x'.repeat(1001);
+      title.fire('change');
+      await flush();
+      assert.strictEqual(app.ops.length, 0, 'oversized title queued no op');
+      assert.match(
+        app.byId['sync-status'].textContent,
+        /Title is too long \(max 1000 characters\); edit not saved/
+      );
+      assert.strictEqual(
+        title.value.length,
+        1001,
+        'oversized text stays in the field to be shortened'
+      );
+
+      // The outbox is not poisoned: a valid edit (exactly at
+      // the limit) queues normally afterwards.
+      title.value = 'y'.repeat(1000);
+      title.fire('change');
+      await flush();
+      assert.strictEqual(app.ops.length, 1);
+      assert.strictEqual(app.ops[0].type, 'note.setTitle');
+      assert.strictEqual(app.ops[0].payload.title.length, 1000);
+    }
+  );
+
+  await check(
+    'app: oversized body and space name are not queued',
+    async () => {
+      const app = await boot();
+      const body = app.field('n1', 'body');
+      body.value = 'x'.repeat(100001);
+      body.fire('change');
+      await flush();
+      assert.strictEqual(app.ops.length, 0, 'oversized body queued no op');
+      assert.match(
+        app.byId['sync-status'].textContent,
+        /Body is too long \(max 100000 characters\); edit not saved/
+      );
+
+      const name = app.byId['space-name'];
+      name.value = 'z'.repeat(1001);
+      name.fire('change');
+      await flush();
+      assert.strictEqual(app.ops.length, 0, 'oversized name queued no op');
+      assert.match(
+        app.byId['sync-status'].textContent,
+        /Space name is too long \(max 1000 characters\); edit not saved/
+      );
+
+      // A valid rename still queues after the rejections.
+      name.value = 'Renamed';
+      name.fire('change');
+      await flush();
+      assert.strictEqual(app.ops.length, 1);
+      assert.strictEqual(app.ops[0].type, 'space.rename');
+      assert.strictEqual(app.ops[0].payload.name, 'Renamed');
     }
   );
 

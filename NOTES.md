@@ -431,3 +431,16 @@ this command is the check of record and PRs quote its output.
   `tests/app.test.cjs` (6 checks; the syncOne stale-reload
   check fails on the pre-fix shell). The #700/#702 fixes are
   unchanged.
+- 2026-12-27 (board #706, Codex P2 on PR #7 head `ed13e8a`):
+  `edit()` in `public/js/app.js` enforces the backend ops-core
+  text limits before creating an op — note title and space
+  name at most 1000 chars, note body at most 100000 (also on
+  `note.create`) — because `appendOps` validates the whole
+  batch, so one oversized paste queued in the outbox would
+  reject every later batch, including its own correction.
+  An oversized edit queues nothing, leaves the text in its
+  field to be shortened, and reports the limit in the sync
+  status; a later valid edit queues normally. Regression
+  checks in `tests/app.test.cjs` (8 checks; oversized
+  title/body/space-name queue no op, at-limit and later valid
+  edits still queue). The #700/#702/#704 fixes are unchanged.
