@@ -4,8 +4,8 @@
  * Signed-out is a fully local app; sign-in is opt-in sync (board
  * #617). This module is the shell only: a small state machine plus a
  * DOM mount, talking to an injected auth adapter. It makes no real
- * Cognito (or any network) calls — lane G supplies the adapter once
- * the backend exists, behind this exact interface:
+ * Cognito (or any network) calls itself — backend.js supplies the
+ * live Cognito adapter (board #670) behind this exact interface:
  *
  *   auth.currentUser()            -> Promise<{ email } | null>
  *   auth.signIn(email, password)  -> Promise<{ email }>
@@ -117,10 +117,22 @@
       if (code === 'OFFLINE') {
         return 'You appear to be offline; your garden is safe on this device.';
       }
+      if (code === 'CONFIRMED_SIGN_IN') {
+        return 'Account confirmed; sign in to start syncing.';
+      }
+      if (code === 'WEAK_PASSWORD') {
+        return 'That password does not meet the account password policy.';
+      }
+      if (code === 'THROTTLED') {
+        return 'Too many attempts; wait a moment and retry.';
+      }
       return 'Something went wrong; please try again.';
     }
 
-    function run(work) {
+    // `errorPatch(err)` may return a snapshot patch for coded
+    // errors that need a state other than the default settle
+    // (e.g. an unconfirmed account goes to the confirm form).
+    function run(work, errorPatch) {
       var before = snapshot.state;
       generation += 1;
       var gen = generation;
@@ -132,9 +144,20 @@
         return emit(patch);
       }
       return work(settle).catch(function (err) {
+        var patch = errorPatch && errorPatch(err);
+        if (patch) return settle(patch);
+        // A confirmed-but-not-signed-in account lands back on
+        // the sign-in form, not the confirm form: both the mode
+        // and the state must leave 'confirm' (board #673).
+        var confirmed = err && err.code === 'CONFIRMED_SIGN_IN';
         return settle({
-          state: before === 'confirm' ? 'confirm' : 'signed-out',
+          state: confirmed
+            ? 'signed-out'
+            : before === 'confirm'
+              ? 'confirm'
+              : 'signed-out',
           error: friendlyError(err),
+          mode: confirmed ? 'sign-in' : snapshot.mode,
         });
       });
     }
@@ -183,15 +206,30 @@
         var problem = validateEmail(email) || validatePassword(password);
         if (problem) return Promise.resolve(emit({ error: problem }));
         var clean = email.trim();
-        return run(function (settle) {
-          return auth.signIn(clean, password).then(function (user) {
-            return settle({
-              state: 'signed-in',
-              email: (user && user.email) || clean,
-              error: null,
+        return run(
+          function (settle) {
+            return auth.signIn(clean, password).then(function (user) {
+              return settle({
+                state: 'signed-in',
+                email: (user && user.email) || clean,
+                error: null,
+              });
             });
-          });
-        });
+          },
+          function (err) {
+            // Account exists but was never confirmed: route to
+            // the confirmation-code form instead of a dead end.
+            if (err && err.code === 'USER_NOT_CONFIRMED') {
+              return {
+                state: 'confirm',
+                email: clean,
+                error:
+                  'This account still needs its confirmation code.',
+              };
+            }
+            return null;
+          }
+        );
       },
       signUp: function (email, password) {
         var blocked = guarded();

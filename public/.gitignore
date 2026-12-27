@@ -1,0 +1,5 @@
+# Deploy-generated backend config (board #670): placed here at
+# deploy time so index.html can fetch ./amplify_outputs.json.
+# Contains real pool/client ids and the AppSync endpoint for one
+# environment; never commit it.
+amplify_outputs.json
