@@ -500,6 +500,105 @@ async function main() {
     assert.ok(postings.length <= core.MAX_POSTINGS_PER_GARDEN);
   });
 
+  await check('concurrent hide/ban during re-publish is not overwritten to published', async () => {
+    const { service, store } = makeService();
+    await service.publishGarden(OWNER, publishArgs());
+    // Admin hide lands while the re-publish snapshot copy is
+    // being replaced (after the status was captured).
+    const replaceNotes = store.replaceNotes.bind(store);
+    store.replaceNotes = async (gardenId, rows) => {
+      const row = store._gardens.get(gardenId);
+      row.status = 'hidden-admin';
+      row.browseKey = 'hidden';
+      return replaceNotes(gardenId, rows);
+    };
+    const republished = await service.publishGarden(OWNER, publishArgs());
+    assert.strictEqual(republished.status, 'hidden-admin', 'hide survives re-publish');
+    assert.strictEqual((await service.browseGardens({})).length, 0);
+    await assert.rejects(
+      service.getGarden(GUEST, { slug: 'fermentation-garden' }),
+      /no such garden/
+    );
+    // Ban landing mid-publish (row not yet published, so the ban
+    // itself hid nothing) also ends hidden, not published.
+    const { service: service2, store: store2 } = makeService();
+    const replaceEdges = store2.replaceEdges.bind(store2);
+    store2.replaceEdges = async (gardenId, rows) => {
+      await store2.setBanned('sub-owner', true);
+      return replaceEdges(gardenId, rows);
+    };
+    const bannedPublish = await service2.publishGarden(OWNER, publishArgs());
+    assert.strictEqual(bannedPublish.status, 'hidden-admin', 'ban during publish hides');
+    assert.strictEqual((await service2.browseGardens({})).length, 0);
+  });
+
+  await check("crashed 'publishing' claim completes to published on retry", async () => {
+    const { service, store } = makeService();
+    // Leftover claim row from a crashed first publish.
+    await store.createGarden({
+      id: 'fermentation-garden',
+      slug: 'fermentation-garden',
+      ownerId: 'sub-owner',
+      spaceId: 'space-1',
+      status: 'publishing',
+      browseKey: 'hidden',
+      publishedAt: '2026-12-28T11:00:00.000Z',
+      tokenPostingsJson: '[]',
+    });
+    const garden = await service.publishGarden(OWNER, publishArgs());
+    assert.strictEqual(garden.status, 'published', 'retry does not stay hidden forever');
+    assert.strictEqual((await service.browseGardens({})).length, 1);
+  });
+
+  await check('browse rechecks candidates: stale GSI row cannot surface a hidden garden', async () => {
+    const { service, store } = makeService();
+    await service.publishGarden(OWNER, publishArgs());
+    const stale = JSON.parse(JSON.stringify(store._gardens.get('fermentation-garden')));
+    await service.adminHideGarden(ADMIN, { slug: 'fermentation-garden' });
+    // Eventually-consistent browse index still returns the
+    // pre-hide summary row.
+    store.listPublished = async () => [stale];
+    assert.deepStrictEqual(await service.browseGardens({}), []);
+    // And a stale summary of a still-published garden projects
+    // the current row, not the stale fields.
+    await service.adminRestoreGarden(ADMIN, { slug: 'fermentation-garden' });
+    store._gardens.get('fermentation-garden').title = 'Current Title';
+    const browse = await service.browseGardens({});
+    assert.strictEqual(browse.length, 1);
+    assert.strictEqual(browse[0].title, 'Current Title');
+  });
+
+  await check('token manifest byte bound: in-caps snapshot cannot exceed item limit', async () => {
+    const { service, store } = makeService();
+    // Long note ids make postingKeys long: 3000 postings would
+    // serialize far past DynamoDB's 400KiB item limit.
+    const notes = {};
+    for (let i = 0; i < 200; i += 1) {
+      const id = 'note-' + i + '-' + 'x'.repeat(180);
+      const tokens = [];
+      for (let j = 0; j < 15; j += 1) tokens.push('tok' + i + 'x' + j);
+      notes[id] = { id, title: 'Title ' + i, body: tokens.join(' ') };
+    }
+    const garden = await service.publishGarden(
+      OWNER,
+      publishArgs({ snapshot: snapshot({ notes, links: {}, rootId: Object.keys(notes)[0] }) })
+    );
+    assert.strictEqual(garden.status, 'published');
+    const row = store._gardens.get('fermentation-garden');
+    const manifestBytes = Buffer.byteLength(row.tokenPostingsJson, 'utf8');
+    assert.ok(
+      manifestBytes <= core.MAX_TOKEN_MANIFEST_BYTES,
+      'manifest ' + manifestBytes + ' bytes within bound'
+    );
+    assert.ok(manifestBytes < 400 * 1024, 'garden row stays under DynamoDB item limit');
+    // Manifest matches the SearchToken rows actually written:
+    // trimmed postings are dropped, not orphaned.
+    assert.strictEqual(JSON.parse(row.tokenPostingsJson).length, store._tokens.size);
+    assert.ok(store._tokens.size < core.MAX_POSTINGS_PER_GARDEN, 'postings were trimmed');
+    // Highest-signal postings survive the trim.
+    assert.strictEqual((await service.searchGardens({ q: 'fermentation' })).length, 1);
+  });
+
   await check('schema pins: guest only on public garden ops, no API key, Admins group', () => {
     const read = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
     const data = read('amplify/data/resource.ts');

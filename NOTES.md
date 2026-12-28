@@ -573,3 +573,22 @@ content edits ship as a PR here, then the publish step re-runs.
   id remap, attribution, caps, malformed refusal, prototype ids,
   seeds). No UI or backend wiring in this lane; seeds publish at
   deploy per the step above.
+- 2026-12-28 (board #739, Codex P1+P2s on PR #12): gardens-core
+  moderation races. Publish's final write re-reads the garden
+  row and preserves its current status, so an admin hide,
+  report auto-hide or ban landing during the snapshot copy is
+  not overwritten back to published (a ban landing mid-publish
+  ends hidden-admin; a row deleted mid-publish is not
+  resurrected); a leftover `publishing` claim completes to
+  published on retry instead of staying hidden. `browseGardens`
+  rechecks browse-GSI candidates against the current row
+  (mirroring search), so a stale index row cannot surface a
+  hidden/unpublished summary. `tokenPostingsJson` is bounded to
+  256KiB (`MAX_TOKEN_MANIFEST_BYTES`, postings trimmed
+  lowest-signal-first and never written, manifest matches the
+  SearchToken rows) so an in-caps snapshot with long note ids
+  cannot push the garden row past DynamoDB's 400KiB item limit.
+  Regression checks in `tests/gardens-backend.test.cjs`
+  (17 checks). Branch updated with main `d2bf2ef` by merge
+  (no force-push); NOTES.md kept both the #720 backend entry
+  and the #722 snapshot section.

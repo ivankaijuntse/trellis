@@ -21,7 +21,11 @@
  * restore returns a garden to published, and restore clears the
  * report rows so a restored garden is not one report from
  * re-hiding. Re-publishing a hidden garden updates its snapshot
- * but never unhides it (moderation evasion). Unpublish deletes
+ * but never unhides it (moderation evasion), including a hide
+ * or ban that lands mid-republish: the final write re-reads
+ * and preserves the current moderation status. A leftover
+ * 'publishing' claim (crashed first publish) completes to
+ * 'published' on the owner's retry. Unpublish deletes
  * the public records only; the private space is untouched.
  */
 
@@ -43,6 +47,12 @@ export const MAX_BLURB = 500;
 export const MAX_DISPLAY_NAME = 60;
 export const MAX_TAGS = 10;
 export const MAX_POSTINGS_PER_GARDEN = 3000;
+// tokenPostingsJson rides on the PublicGarden row, so its byte
+// size is bounded well under DynamoDB's 400KiB item limit (the
+// rest of the row is ~2KiB of capped meta): postings past the
+// bound are dropped lowest-signal-first, never written, so the
+// manifest always matches the SearchToken rows that exist.
+export const MAX_TOKEN_MANIFEST_BYTES = 256 * 1024;
 export const MAX_POSTINGS_PER_TOKEN = 200;
 export const MAX_SEARCH_RESULTS = 50;
 export const MAX_BROWSE_RESULTS = 50;
@@ -297,6 +307,27 @@ export function buildPostings(garden, notes) {
 }
 
 /*
+ * Trim postings (buildPostings order is highest-signal first, so
+ * trimming from the tail drops body tokens before titles) until
+ * the serialized {token, postingKey} manifest fits maxBytes.
+ * Long note ids make postingKeys long, so the count cap alone
+ * cannot keep the garden row under DynamoDB's item limit.
+ */
+export function boundPostingsByManifestBytes(postings, maxBytes) {
+  const encoder = new TextEncoder();
+  const kept = [];
+  let bytes = 2; // '[' + ']'
+  for (const posting of postings) {
+    const entry = JSON.stringify({ token: posting.token, postingKey: posting.postingKey });
+    const entryBytes = encoder.encode(entry).length + (kept.length ? 1 : 0); // comma
+    if (bytes + entryBytes > maxBytes) break;
+    bytes += entryBytes;
+    kept.push(posting);
+  }
+  return kept;
+}
+
+/*
  * Rank search candidates from per-token posting lists: a garden
  * must match every query token (intersection, board #617), score
  * is the summed field weights with each token's contribution
@@ -460,12 +491,21 @@ export function createGardenService({ store, getSpace, getHeadSeq, now, blocklis
       publishedSeq,
       publishedAt: existing ? existing.publishedAt : at.toISOString(),
       updatedAt: at.toISOString(),
-      // Re-publish never unhides: moderation state survives.
-      status: existing ? existing.status : 'published',
-      browseKey: existing && existing.status !== 'published' ? 'hidden' : 'published',
+      // Re-publish never unhides: moderation state survives. A
+      // leftover 'publishing' claim (crashed first publish) is
+      // not moderation: a successful retry publishes it.
+      status:
+        existing && existing.status !== 'publishing' ? existing.status : 'published',
+      browseKey:
+        existing && existing.status !== 'published' && existing.status !== 'publishing'
+          ? 'hidden'
+          : 'published',
       tokenPostingsJson: '[]',
     };
-    const postings = buildPostings(garden, snapshot.notes);
+    const postings = boundPostingsByManifestBytes(
+      buildPostings(garden, snapshot.notes),
+      MAX_TOKEN_MANIFEST_BYTES
+    );
     garden.tokenPostingsJson = JSON.stringify(
       postings.map((p) => ({ token: p.token, postingKey: p.postingKey }))
     );
@@ -493,6 +533,25 @@ export function createGardenService({ store, getSpace, getHeadSeq, now, blocklis
     await store.replaceNotes(slug, snapshot.notes);
     await store.replaceEdges(slug, snapshot.edges);
     await store.replaceTokens(slug, postings, oldPostings);
+    // Preserve current moderation state at the final write: an
+    // admin hide, report auto-hide or publisher ban that landed
+    // while the snapshot copy was being replaced must not be
+    // overwritten back to 'published' by the status captured
+    // before those writes. A 'publishing' claim row completes to
+    // 'published'; a row deleted mid-publish (concurrent
+    // unpublish) is not resurrected.
+    const current = await store.getGarden(slug);
+    if (!current || current.ownerId !== caller.userId) {
+      throw codedError('CONFLICT', 'garden changed during publish; retry');
+    }
+    garden.status =
+      current.status === 'publishing' ? 'published' : current.status;
+    if (garden.status === 'published' && (await store.isBanned(caller.userId))) {
+      // Ban landed during the copy (its hide only applies to a
+      // row that was already published when the ban was set).
+      garden.status = 'hidden-admin';
+    }
+    garden.browseKey = garden.status === 'published' ? 'published' : 'hidden';
     await store.putGarden(garden);
     return publicGarden(garden);
   }
@@ -515,9 +574,20 @@ export function createGardenService({ store, getSpace, getHeadSeq, now, blocklis
 
   async function browseGardens({ tag, limit } = {}) {
     const wanted = tag ? normalizeTags([tag])[0] : null;
-    const gardens = await store.listPublished(200);
-    return gardens
-      .filter((g) => g.status === 'published')
+    const candidates = await store.listPublished(200);
+    // The browse GSI is eventually consistent: a stale index row
+    // can still surface a garden that was just hidden or
+    // unpublished. Recheck every candidate against the current
+    // garden row (mirroring searchGardens) and project the
+    // current row, never the stale summary.
+    const seen = new Set();
+    const current = await Promise.all(
+      candidates
+        .filter((g) => g && g.id && !seen.has(g.id) && seen.add(g.id))
+        .map((g) => store.getGarden(g.id))
+    );
+    return current
+      .filter((g) => g && g.status === 'published')
       .filter((g) => !wanted || (g.tags || []).includes(wanted))
       .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))
       .slice(0, clampLimit(limit, 20, MAX_BROWSE_RESULTS))
