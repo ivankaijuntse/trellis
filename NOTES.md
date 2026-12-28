@@ -696,3 +696,30 @@ content edits ship as a PR here, then the publish step re-runs.
   rejected (owner retry then completes), `publishing` hide
   rejected, and settled states still hiding, in
   `tests/gardens-backend.test.cjs` (28 checks).
+- 2026-12-28 (board #744, deferred P2s from PR #12 advisory
+  #741/#743): publisher ban scope + SearchToken crash cleanup.
+  `adminSetPublisherBan` now hides every `published` garden the
+  owner has (named slug always included explicitly, since the
+  owner index is eventually consistent; conditional field-only
+  transitions after `setBanned`, already-hidden rows keep their
+  state, unbanning does not unhide), so a banned publisher's
+  other gardens no longer stay guest-visible. Token cleanup no
+  longer relies on the committed manifest alone: publish stores
+  the incoming postings not in the row's manifest as a
+  byte-budgeted `pendingTokenDeltaJson` (96KiB, so manifest +
+  delta stay under DynamoDB's 400KiB item limit; postings past
+  the budget are trimmed, never written; field-only
+  `updateGardenPendingTokens`, row must exist) before
+  `replaceTokens`, the final put clears it in the same write
+  that commits the manifest, and retry/unpublish delete the
+  committed+delta union (deduped by key), so a crash after
+  `replaceTokens` followed by a retry with a different snapshot
+  leaves no orphan postings. `searchGardens` also reconciles
+  against the committed manifest (every query token must match
+  through a committed posting; score/matched notes recomputed
+  from committed postings only), so any orphan row that does
+  exist is never searchable. Regression checks pin ban hiding
+  all owner gardens (other owner untouched) and the
+  crash-after-`replaceTokens` retry/unpublish cleanup plus
+  orphan search exclusion, in `tests/gardens-backend.test.cjs`
+  (30 checks).

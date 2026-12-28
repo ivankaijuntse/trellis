@@ -175,6 +175,29 @@ const store = {
       throw err;
     }
   },
+  async updateGardenPendingTokens(id: string, pendingJson: string) {
+    // Field-only pending-delta write before replaceTokens:
+    // records the in-flight attempt's SearchToken keys on the
+    // garden row so a crash after the token writes can still
+    // be cleaned up by the retry/unpublish. Touches nothing
+    // else, so a moderation transition landing during the
+    // publish copy survives; a deleted row is not resurrected.
+    try {
+      await doc.send(
+        new UpdateCommand({
+          TableName: tables.garden,
+          Key: { id },
+          UpdateExpression: 'SET pendingTokenDeltaJson = :pending',
+          ConditionExpression: 'attribute_exists(id)',
+          ExpressionAttributeValues: { ':pending': pendingJson },
+        })
+      );
+      return true;
+    } catch (err: any) {
+      if (err && err.name === 'ConditionalCheckFailedException') return false;
+      throw err;
+    }
+  },
   async deleteGarden(id: string) {
     await doc.send(new DeleteCommand({ TableName: tables.garden, Key: { id } }));
   },
@@ -289,9 +312,15 @@ const store = {
   },
   async replaceTokens(gardenId: string, postings: any[], oldPostings: any[]) {
     const keep = new Set(postings.map((p) => p.token + '|' + p.postingKey));
-    const deletes = (oldPostings || [])
-      .filter((p: any) => !keep.has(p.token + '|' + p.postingKey))
-      .map((p: any) => ({ token: p.token, postingKey: p.postingKey }));
+    // Dedupe by key: oldPostings is the committed+pending
+    // manifest union, and a batch delete with a repeated key
+    // is a DynamoDB validation error.
+    const deleteByKey = new Map();
+    for (const p of oldPostings || []) {
+      const key = p.token + '|' + p.postingKey;
+      if (!keep.has(key)) deleteByKey.set(key, { token: p.token, postingKey: p.postingKey });
+    }
+    const deletes = [...deleteByKey.values()];
     await batchWrite(
       tables.searchToken,
       postings.map((p) => ({ __typename: 'SearchToken', ...p })),
@@ -300,11 +329,14 @@ const store = {
     void gardenId;
   },
   async deleteTokens(postings: any[]) {
-    await batchWrite(
-      tables.searchToken,
-      [],
-      (postings || []).map((p: any) => ({ token: p.token, postingKey: p.postingKey }))
-    );
+    const deleteByKey = new Map();
+    for (const p of postings || []) {
+      deleteByKey.set(p.token + '|' + p.postingKey, {
+        token: p.token,
+        postingKey: p.postingKey,
+      });
+    }
+    await batchWrite(tables.searchToken, [], [...deleteByKey.values()]);
   },
   queryToken(token: string, limit: number) {
     return queryAll(
