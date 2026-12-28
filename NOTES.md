@@ -608,3 +608,18 @@ content edits ship as a PR here, then the publish step re-runs.
   bytes (`MAX_EDGE_KEY_BYTES`) in `sanitizeSnapshot`, before
   any publish writes. Regression checks in
   `tests/gardens-backend.test.cjs` (21 checks).
+- 2026-12-28 (board #750, advisory #747 P1 on PR #12):
+  `adminSetPublisherBan` decides its hide after `setBanned`,
+  not from the pre-ban read. A ban starting while a first
+  publish was still `publishing`, with the flag landing after
+  publish's post-put `isBanned` check, previously left a banned
+  publisher's garden `published`/`browseKey=published`; now the
+  ban follows `setBanned` with a field-only
+  `updateGardenStatus('hidden-admin', expectedStatus:
+  'published')`, so the hide wins on either side of publish's
+  final put (still-`publishing` rows are hidden by publish's
+  own post-`setBanned` check), and deleted/already-hidden rows
+  are untouched. The ban returns a re-read admin view
+  (`NOT_FOUND` if the row was deleted mid-ban). Gated-store
+  regression check forces that exact interleaving in
+  `tests/gardens-backend.test.cjs` (22 checks).

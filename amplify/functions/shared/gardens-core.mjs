@@ -803,10 +803,24 @@ export function createGardenService({ store, getSpace, getHeadSeq, now, blocklis
     const garden = await store.getGarden(slug);
     if (!garden) throw codedError('NOT_FOUND', 'no such garden');
     await store.setBanned(garden.ownerId, banned === true);
-    if (banned === true && garden.status === 'published') {
-      return adminSetStatus(caller, slug, 'hidden-admin');
+    if (banned === true) {
+      // Decide the hide after setBanned, not from the pre-ban
+      // read: if the ban started while a first publish was still
+      // 'publishing' and the flag landed after publishGarden's
+      // post-put isBanned check, that read says not-published
+      // yet the row is now published, and neither side would
+      // hide it. The conditional field-only transition hides a
+      // row that is published now; if it is still 'publishing',
+      // publishGarden's own isBanned check (which runs after
+      // this setBanned) hides it instead. A deleted or already
+      // hidden row is left exactly as it is.
+      await store.updateGardenStatus(
+        slug, 'hidden-admin', clock().toISOString(), 'published'
+      );
     }
-    return adminGardenView(garden);
+    const current = await store.getGarden(slug);
+    if (!current) throw codedError('NOT_FOUND', 'no such garden');
+    return adminGardenView(current);
   }
 
   return {

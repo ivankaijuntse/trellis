@@ -766,6 +766,76 @@ async function main() {
     assert.throws(() => core.sanitizeSnapshot(over), /edge key exceeds 1024/);
   });
 
+  await check('ban starting during publishing hides even when setBanned lands after publish', async () => {
+    const { service, store } = makeService();
+    const slug = 'fermentation-garden';
+    const deferred = () => {
+      let resolve;
+      const promise = new Promise((r) => { resolve = r; });
+      return { promise, resolve };
+    };
+    // Gate publish at its final put (row still 'publishing',
+    // pre-put isBanned already read false) and gate the ban's
+    // setBanned until publish has fully returned, so the exact
+    // losing interleaving is forced: ban reads 'publishing',
+    // publish's post-put isBanned reads not-yet-banned, publish
+    // returns 'published', only then does the flag land.
+    const putEntered = deferred();
+    const putRelease = deferred();
+    const put = store.putGardenIfUnchanged.bind(store);
+    store.putGardenIfUnchanged = async (garden, expected) => {
+      putEntered.resolve();
+      await putRelease.promise;
+      return put(garden, expected);
+    };
+    const banEntered = deferred();
+    const banRelease = deferred();
+    const setBanned = store.setBanned.bind(store);
+    store.setBanned = async (ownerId, banned) => {
+      banEntered.resolve();
+      await banRelease.promise;
+      return setBanned(ownerId, banned);
+    };
+    const publishing = service.publishGarden(OWNER, publishArgs());
+    await putEntered.promise;
+    assert.strictEqual(store._gardens.get(slug).status, 'publishing');
+    const banning = service.adminSetPublisherBan(ADMIN, { slug, banned: true });
+    await banEntered.promise;
+    putRelease.resolve();
+    const published = await publishing;
+    assert.strictEqual(published.status, 'published', 'publish wins its side of the race');
+    banRelease.resolve();
+    const banned = await banning;
+    assert.strictEqual(banned.status, 'hidden-admin', 'ban hides after setBanned, not from its stale read');
+    const row = store._gardens.get(slug);
+    assert.strictEqual(row.status, 'hidden-admin');
+    assert.strictEqual(row.browseKey, 'hidden');
+    assert.deepStrictEqual(await service.browseGardens({}), []);
+    await assert.rejects(service.publishGarden(OWNER, publishArgs()), /may not publish/);
+
+    // The conditional hide never overwrites another moderation
+    // state and never resurrects a row deleted mid-ban.
+    const { service: service2, store: store2 } = makeService();
+    await service2.publishGarden(OWNER, publishArgs());
+    const autoHidden = store2._gardens.get(slug);
+    autoHidden.status = 'hidden-auto';
+    autoHidden.browseKey = 'hidden';
+    const bannedAuto = await service2.adminSetPublisherBan(ADMIN, { slug, banned: true });
+    assert.strictEqual(bannedAuto.status, 'hidden-auto', 'already-hidden row is untouched');
+    const { service: service3, store: store3 } = makeService();
+    await service3.publishGarden(OWNER, publishArgs());
+    const setBanned3 = store3.setBanned.bind(store3);
+    store3.setBanned = async (ownerId, bannedFlag) => {
+      await store3.deleteGarden(slug);
+      return setBanned3(ownerId, bannedFlag);
+    };
+    await assert.rejects(
+      service3.adminSetPublisherBan(ADMIN, { slug, banned: true }),
+      /no such garden/
+    );
+    assert.strictEqual(store3._gardens.size, 0, 'deleted row is not resurrected');
+  });
+
   await check('schema pins: guest only on public garden ops, no API key, Admins group', () => {
     const read = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
     const data = read('amplify/data/resource.ts');
