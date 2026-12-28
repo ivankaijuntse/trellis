@@ -445,9 +445,27 @@
     );
   }
 
+  // A space still being planted from a public garden (board
+  // #770) must not sync until its whole op chain has queued,
+  // or another device discovers a partial copy. gardens.js
+  // owns the marker; read its localStorage key directly too,
+  // so exclusion holds even if that script failed to load.
+  function isPlantingSpace(spaceId) {
+    var Gardens = window.TrellisGardens;
+    if (Gardens && typeof Gardens.isPlanting === 'function') {
+      return Gardens.isPlanting(spaceId);
+    }
+    try {
+      var ids = JSON.parse(
+        window.localStorage.getItem('trellis.gardens.planting') || '[]');
+      return Array.isArray(ids) && ids.indexOf(spaceId) !== -1;
+    } catch (err) { return false; }
+  }
+
   // Ensure the owner-checked Space row exists, then push/pull.
   // The sync client coalesces concurrent runs per space.
   function syncOne(spaceId) {
+    if (isPlantingSpace(spaceId)) return Promise.resolve(null);
     return store.getSpace(spaceId).then(function (space) {
       if (!space) return null;
       return transport.ensureSpace(space).then(
@@ -522,14 +540,18 @@
       .catch(function () { /* local sync still attempted */ })
       .then(function () { return store.listSpaces(); })
       .then(function (summaries) {
-        return summaries.reduce(function (chain, summary) {
-          return chain.then(function () {
-            return syncOne(summary.id).catch(function () {
-              /* per-space status already reported (sync client
-                 onStatus, or reportSyncError for ensureSpace) */
+        return summaries
+          .filter(function (summary) {
+            return !isPlantingSpace(summary.id);
+          })
+          .reduce(function (chain, summary) {
+            return chain.then(function () {
+              return syncOne(summary.id).catch(function () {
+                /* per-space status already reported (sync client
+                   onStatus, or reportSyncError for ensureSpace) */
+              });
             });
-          });
-        }, Promise.resolve());
+          }, Promise.resolve());
       });
   }
 

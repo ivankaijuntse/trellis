@@ -28,7 +28,18 @@
  * way the copy is stored through queuePlantedSpace (board
  * #765): an empty shell plus note/edge/root ops queued via
  * localEdit, so the planted contents sync to other devices
- * instead of existing only in this device's IndexedDB.
+ * instead of existing only in this device's IndexedDB. While
+ * that op chain is still queueing, a persistent plant marker
+ * (board #770) excludes the half-planted space from app.js
+ * sync, so the 30s poll cannot push a partial copy that
+ * another device would discover; the marker clears only when
+ * the chain completes or the failed copy is deleted, so a
+ * tab closed mid-plant leaves a local-only partial that
+ * never syncs. The browse view also has a "My gardens"
+ * owner view (transport.myList) listing own gardens including
+ * hidden (auto/admin) ones, with unpublish, since hidden
+ * gardens are unreachable from browse/search yet still count
+ * toward the publish quota.
  *
  * Rendering safety: garden content is untrusted. Everything is
  * rendered with textContent (no innerHTML anywhere in this
@@ -157,7 +168,11 @@
       // the exact value for the admin page.
       status: raw.status === 'published' || raw.status == null
         ? 'published' : 'hidden',
-      rawStatus: typeof raw.status === 'string' ? raw.status : 'published',
+      // Preserve an already-normalized rawStatus (showMine
+      // re-normalizes myList rows) so hidden-auto/admin is not
+      // flattened to plain 'hidden' in the owner view.
+      rawStatus: typeof raw.rawStatus === 'string' ? raw.rawStatus
+        : (typeof raw.status === 'string' ? raw.status : 'published'),
       rootId: typeof raw.rootId === 'string' && noteIds[raw.rootId]
         ? raw.rootId : null,
       notes: notes,
@@ -374,6 +389,69 @@
       (garden.licence ? ' · ' + garden.licence : '');
   }
 
+  /* ---------- plant marker (board #770) ---------- */
+
+  // Space ids whose plant op chain has not finished queueing.
+  // Persisted in localStorage (app.js reads the same key to
+  // exclude these spaces from sync) with an in-memory fallback
+  // when storage is unavailable or throws; the fallback still
+  // covers the in-session sync poll, just not a tab close.
+  var PLANTING_KEY = 'trellis.gardens.planting';
+  var plantingMemory = Object.create(null);
+  // Storage object whose last write threw (quota/private mode):
+  // reads of it would return the stale persisted list and drop
+  // the in-memory fallback, so it stays authoritative in-session.
+  var plantingFailedStorage = null;
+
+  function plantingStorage(explicit) {
+    if (explicit) return explicit;
+    try {
+      return typeof window !== 'undefined' && window.localStorage
+        ? window.localStorage : null;
+    } catch (err) { return null; }
+  }
+
+  function plantingSpaceIds(storage) {
+    var store = plantingStorage(storage);
+    if (!store || store === plantingFailedStorage) {
+      return Object.keys(plantingMemory);
+    }
+    try {
+      var parsed = JSON.parse(store.getItem(PLANTING_KEY) || '[]');
+      return Array.isArray(parsed)
+        ? parsed.filter(function (id) { return typeof id === 'string'; })
+        : [];
+    } catch (err) { return Object.keys(plantingMemory); }
+  }
+
+  function writePlanting(ids, storage) {
+    plantingMemory = Object.create(null);
+    ids.forEach(function (id) { plantingMemory[id] = true; });
+    var store = plantingStorage(storage);
+    if (!store) return;
+    try {
+      if (ids.length) store.setItem(PLANTING_KEY, JSON.stringify(ids));
+      else store.removeItem(PLANTING_KEY);
+      if (plantingFailedStorage === store) plantingFailedStorage = null;
+    } catch (err) { plantingFailedStorage = store; }
+  }
+
+  function markPlanting(spaceId, storage) {
+    var ids = plantingSpaceIds(storage);
+    if (ids.indexOf(spaceId) === -1) ids.push(spaceId);
+    writePlanting(ids, storage);
+  }
+
+  function unmarkPlanting(spaceId, storage) {
+    writePlanting(plantingSpaceIds(storage).filter(function (id) {
+      return id !== spaceId;
+    }), storage);
+  }
+
+  function isPlanting(spaceId, storage) {
+    return plantingSpaceIds(storage).indexOf(spaceId) !== -1;
+  }
+
   // Persist a planted copy so it syncs (board #765): putSpace of
   // the finished space alone queues zero outbox ops, and sync
   // only uploads outbox ops (ensureSpace carries name/root/theme
@@ -385,7 +463,8 @@
   // queues each op in the outbox in one transaction. A rejected
   // op or any failure removes the half-planted space rather
   // than leaving a copy that can never sync whole.
-  function queuePlantedSpace(store, space, Model, Oplog) {
+  function queuePlantedSpace(store, space, Model, Oplog, options) {
+    var markerStorage = options && options.markerStorage;
     // Coerce before minting ops: an invalid colour or non-finite
     // position in a note.create payload would be rejected by the
     // backend and poison every later outbox batch.
@@ -399,6 +478,10 @@
       createdAt: space.createdAt,
       updatedAt: space.updatedAt,
     });
+    // Mark before the shell exists locally, so no sync poll can
+    // see the space unmarked; cleared below only once the whole
+    // chain queued (or the failed copy was deleted).
+    markPlanting(space.id, markerStorage);
     return store.deviceId().then(function (deviceId) {
       var clock = Oplog.createClock(deviceId);
       function edit(type, payload) {
@@ -445,10 +528,27 @@
       }
       return chain.then(function () {
         return store.getSpace(space.id);
+      }).then(function (stored) {
+        unmarkPlanting(space.id, markerStorage);
+        return stored;
       }).catch(function (err) {
         return store.deleteSpace(space.id).catch(function () {
           return null;
-        }).then(function () { throw err; });
+        }).then(function () {
+          unmarkPlanting(space.id, markerStorage);
+          throw err;
+        });
+      });
+    }).catch(function (err) {
+      // deviceId() itself failed before the chain existed (the
+      // chain catch above rethrows here too; delete/unmark are
+      // idempotent): never strand the marker on a space that
+      // was not planted.
+      return store.deleteSpace(space.id).catch(function () {
+        return null;
+      }).then(function () {
+        unmarkPlanting(space.id, markerStorage);
+        throw err;
       });
     });
   }
@@ -1021,6 +1121,14 @@
           slug: slug, reportCount: g.reportCount, status: g.status,
         });
       },
+      // Owner view (board #770): own gardens including hidden
+      // ones, which browse/search/get exclude. The stub has no
+      // owner split, so every demo garden counts as own.
+      myList: function () {
+        return Promise.resolve(Object.keys(gardens).map(function (s) {
+          return copy(gardens[s]);
+        }));
+      },
       adminList: function () {
         return Promise.resolve(Object.keys(gardens).map(function (s) {
           return copy(gardens[s]);
@@ -1149,6 +1257,7 @@
       searchRow.appendChild(searchInput);
       searchRow.appendChild(button('Search', runSearch));
       searchRow.appendChild(button('Publish a garden', showPublish));
+      searchRow.appendChild(button('My gardens', showMine));
       searchRow.appendChild(button('Admin', showAdmin));
       view.appendChild(searchRow);
       var results = el('div', 'gardens-results');
@@ -1323,6 +1432,54 @@
       }).catch(fail);
     }
 
+    // Owner management view (board #770): myList returns own
+    // gardens in every status, so a garden hidden by reports
+    // or an admin — invisible to browse/search and unreachable
+    // via its page, yet still counting toward the publish
+    // quota — can still be unpublished here after a reload.
+    function showMine() {
+      view.replaceChildren();
+      view.appendChild(button('← All gardens', function () { showBrowse(''); }));
+      view.appendChild(el('h3', null, 'My gardens'));
+      view.appendChild(el('p', null,
+        'Your published gardens, including hidden ones. Hidden ' +
+        'gardens do not appear in browse or search but still ' +
+        'count toward your garden quota until unpublished. ' +
+        'On the live backend this needs sign-in.'));
+      var list = el('div', 'gardens-results');
+      view.appendChild(list);
+      transport.myList().then(function (gardens) {
+        (gardens || []).map(normalizeGarden).filter(Boolean)
+          .forEach(function (g) {
+            var row = el('article', 'gardens-card');
+            row.appendChild(el('h4', null, g.title + ' (' + g.slug + ')'));
+            row.appendChild(el('p', 'gardens-byline',
+              'status: ' + (g.rawStatus || g.status) +
+              (g.status === 'published'
+                ? '' : ' · hidden from browse/search')));
+            if (g.blurb) row.appendChild(el('p', null, g.blurb));
+            if (g.status === 'published') {
+              row.appendChild(button('Open garden', function () {
+                showGarden(g.slug);
+              }));
+            }
+            row.appendChild(button('Unpublish', function () {
+              transport.unpublish(g.slug).then(function () {
+                setStatus('Unpublished "' + g.title +
+                  '". The public copy is removed; your private ' +
+                  'space is untouched.');
+                showMine();
+              }).catch(fail);
+            }));
+            list.appendChild(row);
+          });
+        if (!list.children.length) {
+          list.appendChild(el('p', null,
+            'You have not published any gardens yet.'));
+        }
+      }).catch(fail);
+    }
+
     function showPublish() {
       view.replaceChildren();
       view.appendChild(button('← All gardens', function () { showBrowse(''); }));
@@ -1467,6 +1624,11 @@
     snapshotFromSpace: snapshotFromSpace,
     gardenToSnapshot: gardenToSnapshot,
     queuePlantedSpace: queuePlantedSpace,
+    isPlanting: isPlanting,
+    plantingSpaceIds: plantingSpaceIds,
+    markPlanting: markPlanting,
+    unmarkPlanting: unmarkPlanting,
+    PLANTING_KEY: PLANTING_KEY,
     publishSnapshotProblems: publishSnapshotProblems,
     attributionLine: attributionLine,
     parseGardenOutputs: parseGardenOutputs,

@@ -2,7 +2,8 @@
 /*
  * Gardens frontend suite (board #721, live wiring #762):
  * rendering/escaping, publish-form validation, search ranking,
- * stub transport rules, #722 snapshot conformance (validated by
+ * stub transport rules, owner myList view + plant marker
+ * (board #770), #722 snapshot conformance (validated by
  * garden-import and the backend sanitizeSnapshot), and the live
  * AppSync transport against a mock fetch (guest SigV4 signing,
  * signed-in publish, error mapping).
@@ -248,6 +249,109 @@ async function main() {
       planted.attribution);
   });
 
+  await check('plant marker: set before shell, held mid-chain, cleared after', async () => {
+    const planted = GardenImport.plantCopy(
+      Gardens.gardenToSnapshot(Gardens.normalizeGarden({
+        slug: 'plant-me', title: 'Plant Me', displayName: 'Wren',
+        status: 'published', rootId: 'n1',
+        notes: [{ id: 'n1', title: 'Root', body: '', x: 0, y: 0 }],
+        edges: [],
+      })), {});
+    assert.strictEqual(planted.ok, true);
+    const markerStorage = createFakeLocalStorage();
+    const store = await Storage.openStore({
+      indexedDB: createFakeIndexedDB(),
+      localStorage: createFakeLocalStorage(),
+    });
+    const seen = [];
+    const wrapped = Object.assign({}, store, {
+      putSpace: (space) => {
+        seen.push(['putSpace', Gardens.isPlanting(space.id, markerStorage)]);
+        return store.putSpace(space);
+      },
+      localEdit: (op) => {
+        seen.push(['localEdit', Gardens.isPlanting(op.spaceId, markerStorage)]);
+        return store.localEdit(op);
+      },
+    });
+    await Gardens.queuePlantedSpace(
+      wrapped, planted.space, Model, Oplog, { markerStorage });
+    assert.ok(seen.length > 1, 'shell + ops observed');
+    assert.ok(seen.every(([, marked]) => marked),
+      'marked from shell putSpace through every queued op: ' +
+        JSON.stringify(seen));
+    assert.strictEqual(
+      Gardens.isPlanting(planted.space.id, markerStorage), false,
+      'marker cleared once the chain completed');
+    assert.strictEqual(markerStorage.getItem(Gardens.PLANTING_KEY), null);
+  });
+
+  await check('plant marker: failure deletes copy and clears marker', async () => {
+    const markerStorage = createFakeLocalStorage();
+    const store = await Storage.openStore({
+      indexedDB: createFakeIndexedDB(),
+      localStorage: createFakeLocalStorage(),
+    });
+    const space = Model.createSpace({ name: 'Doomed plant' });
+    space.notes.n1 = {
+      id: 'n1', title: 'Root', body: '', x: 0, y: 0, color: null,
+      pinned: false, collapsed: false, createdAt: 1, updatedAt: 1,
+    };
+    space.rootId = 'n1';
+    const failing = Object.assign({}, store, {
+      localEdit: () => Promise.resolve({ applied: false, reason: 'nope' }),
+    });
+    await assert.rejects(
+      Gardens.queuePlantedSpace(
+        failing, space, Model, Oplog, { markerStorage }),
+      /rejected: nope/);
+    assert.strictEqual(await store.getSpace(space.id), null,
+      'half-planted space deleted');
+    assert.strictEqual(Gardens.isPlanting(space.id, markerStorage), false,
+      'marker cleared after cleanup, space not stranded marked');
+  });
+
+  await check('plant marker: persisted ids survive a reload read', () => {
+    const markerStorage = createFakeLocalStorage();
+    Gardens.markPlanting('space-half', markerStorage);
+    // A fresh read of the same storage (tab closed mid-plant,
+    // reopened) still excludes the partial copy from sync.
+    assert.strictEqual(Gardens.isPlanting('space-half', markerStorage), true);
+    assert.deepStrictEqual(
+      Gardens.plantingSpaceIds(markerStorage), ['space-half']);
+    Gardens.unmarkPlanting('space-half', markerStorage);
+    assert.strictEqual(Gardens.isPlanting('space-half', markerStorage), false);
+  });
+
+  await check('plant marker: failed storage write keeps in-memory fallback', () => {
+    // localStorage readable but setItem throws (quota/private
+    // mode): the persisted list stays empty, so reads must use
+    // the in-memory copy or the sync poll pushes a partial copy.
+    const backing = createFakeLocalStorage();
+    const unwritable = {
+      getItem: (k) => backing.getItem(k),
+      setItem: () => { throw new Error('quota'); },
+      removeItem: () => { throw new Error('quota'); },
+    };
+    Gardens.markPlanting('space-unwritable', unwritable);
+    assert.strictEqual(
+      Gardens.isPlanting('space-unwritable', unwritable), true);
+    Gardens.unmarkPlanting('space-unwritable', unwritable);
+    assert.strictEqual(
+      Gardens.isPlanting('space-unwritable', unwritable), false);
+  });
+
+  await check('normalizeGarden: re-normalizing keeps rawStatus', () => {
+    // showMine re-normalizes myList rows; hidden-auto must not
+    // flatten to plain 'hidden' in the owner view.
+    const once = Gardens.normalizeGarden({
+      slug: 'hidden-one', title: 'Hidden', status: 'hidden-auto',
+    });
+    const twice = Gardens.normalizeGarden(once);
+    assert.strictEqual(twice.status, 'hidden');
+    assert.strictEqual(twice.rawStatus, 'hidden-auto');
+  });
+
   const stub = Gardens.createStubTransport();
   await check('stub: browse/search/get demo gardens', async () => {
     const all = await stub.list();
@@ -298,6 +402,22 @@ async function main() {
     await stub.adminHide('chess-endings');
     assert.strictEqual(await stub.get('chess-endings'), null);
     await stub.adminRestore('chess-endings');
+  });
+
+  await check('stub: myList owner view includes hidden, unpublish frees it', async () => {
+    const own = Gardens.createStubTransport();
+    await own.adminHide('chess-endings');
+    assert.strictEqual(await own.get('chess-endings'), null,
+      'hidden garden unreachable via get/browse');
+    assert.ok(!(await own.list()).some((g) => g.slug === 'chess-endings'));
+    const mine = await own.myList();
+    const hidden = mine.find((g) => g.slug === 'chess-endings');
+    assert.ok(hidden, 'myList still lists the hidden garden');
+    assert.strictEqual(hidden.status, 'hidden');
+    assert.strictEqual(mine.length, 3, 'published and hidden both listed');
+    await own.unpublish('chess-endings');
+    assert.ok(!(await own.myList()).some((g) => g.slug === 'chess-endings'),
+      'unpublish from owner view removes it (quota freed)');
   });
 
   await check('stub: returned gardens are copies, not live objects', async () => {
@@ -557,6 +677,39 @@ async function main() {
     assert.strictEqual(admin[0].ownerId, undefined);
     assert.strictEqual(admin[0].spaceId, undefined);
     assert.strictEqual(admin[0].reportCount, 3);
+  });
+
+  await check('live: myList keeps hidden statuses for owner view', async () => {
+    const fetchImpl = mockFetch(() => ({
+      status: 200,
+      body: {
+        data: {
+          myGardens: [
+            summary,
+            { ...summary, slug: 'hidden-one', status: 'hidden-auto',
+              spaceId: 'space-9', reportCount: 3 },
+          ],
+        },
+      },
+    }));
+    const live = Gardens.createLiveTransport({
+      config: Gardens.parseGardenOutputs(outputs),
+      fetch: fetchImpl,
+      getIdToken: () => Promise.resolve('id-token-1'),
+    });
+    const mine = await live.myList();
+    assert.deepStrictEqual(mine.map((g) => g.slug),
+      ['tidepool-notes', 'hidden-one']);
+    assert.strictEqual(mine[1].status, 'hidden');
+    assert.strictEqual(mine[1].rawStatus, 'hidden-auto');
+    assert.strictEqual(mine[1].spaceId, undefined, 'spaceId not rendered');
+    assert.match(JSON.parse(fetchImpl.calls[0].init.body).query, /myGardens/);
+    const signedOut = Gardens.createLiveTransport({
+      config: Gardens.parseGardenOutputs(outputs),
+      fetch: fetchImpl,
+      getIdToken: () => Promise.resolve(null),
+    });
+    await assert.rejects(signedOut.myList(), /Sign in/);
   });
 
   await check('detectTransport: live with outputs, stub without', async () => {

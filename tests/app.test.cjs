@@ -18,7 +18,10 @@
  *     inside its async callback, so a space switch completing
  *     while the read is pending is not overwritten by the
  *     stale space (board #704);
- *  6. backend text limits (title/space name 1000, body 100000)
+ *  6. a space still being planted (board #770 marker) is
+ *     excluded from syncAllSpaces/syncOne until planting
+ *     completes, so no partial copy reaches other devices;
+ *  7. backend text limits (title/space name 1000, body 100000)
  *     are enforced before an op is queued, so an oversized
  *     paste cannot poison the outbox and a later valid edit
  *     still queues (board #706).
@@ -108,6 +111,8 @@ async function boot(options) {
   let resolveEdit = null;
   let gate = null;
   const ops = [];
+  const synced = [];
+  const ensured = [];
   const store = {
     deviceId: () => Promise.resolve('device-1'),
     listSpaces: () =>
@@ -162,9 +167,17 @@ async function boot(options) {
     TrellisStorage: { openStore: () => Promise.resolve(store) },
     TrellisSync: live
       ? { createSyncClient: () => ({
-          syncSpace: () => Promise.resolve({ pushed: 0, pulled: 0 }),
+          syncSpace: (id) => {
+            synced.push(id);
+            return Promise.resolve({ pushed: 0, pulled: 0 });
+          },
         }) }
       : {},
+    TrellisGardens: {
+      isPlanting: (id) =>
+        !!options && Array.isArray(options.planting) &&
+        options.planting.indexOf(id) !== -1,
+    },
     TrellisAuthUi: live ? { mountAuthShell: () => {} } : {},
     TrellisBackend: live
       ? {
@@ -175,7 +188,10 @@ async function boot(options) {
               Promise.resolve({ email: 'user@example.com' }),
           }),
           createAppSyncTransport: () => ({
-            ensureSpace: () => Promise.resolve(),
+            ensureSpace: (space) => {
+              ensured.push(space.id);
+              return Promise.resolve();
+            },
             listRemoteSpaces: () => Promise.resolve([]),
           }),
         }
@@ -213,6 +229,8 @@ async function boot(options) {
     byId,
     document,
     ops,
+    synced,
+    ensured,
     field,
     button,
     spaces,
@@ -419,6 +437,18 @@ async function main() {
       assert.strictEqual(app.byId['space-name'].value, 'Two');
       assert.strictEqual(app.field('n2', 'title').value, 'Beta');
       assert.strictEqual(app.field('n1', 'title'), undefined);
+    }
+  );
+
+  await check(
+    'app: planting space is excluded from sync until marker clears',
+    async () => {
+      const app = await boot({ live: true, planting: ['s2'] });
+      await flush();
+      assert.deepStrictEqual(app.ensured, ['s1'],
+        'ensureSpace never runs for the half-planted space');
+      assert.deepStrictEqual(app.synced, ['s1'],
+        'syncAllSpaces pushes/pulls only the completed space');
     }
   );
 

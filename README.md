@@ -39,7 +39,8 @@ node tests/run-all.cjs
 
 Below the app shell, the public gardens section
 (`public/js/gardens.js`) offers signed-out browse/search,
-read-only garden pages, publish/unpublish, plant-a-copy,
+read-only garden pages, publish/unpublish (including a
+"My gardens" owner view listing hidden gardens), plant-a-copy,
 reporting and admin hide/restore. With a deployed
 `amplify_outputs.json` it talks to the live gardens backend
 (guest browse/search/report via identity-pool signing,

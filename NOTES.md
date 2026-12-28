@@ -848,3 +848,27 @@ content edits ship as a PR here, then the publish step re-runs.
   Regression check pins the colliding pair publishing as two
   distinct rows, in `tests/gardens-backend.test.cjs`
   (33 checks).
+- 2026-12-28 (board #770, P2s from PR #11 Tier B review #732
+  + advisory #768): owner "My gardens" view + partial-plant
+  sync window. Browse gains a My gardens view over
+  `transport.myList` (live `myGardens`, now also implemented
+  on the stub) listing own gardens in every status including
+  hidden-auto/hidden-admin, with unpublish per row — hidden
+  gardens were unreachable after reload (browse/search/get
+  exclude them) yet counted toward the 10-garden quota.
+  Plant-a-copy now sets a persistent plant marker
+  (`trellis.gardens.planting` in localStorage, in-memory
+  fallback; `Gardens.isPlanting/markPlanting/unmarkPlanting`)
+  before the shell `putSpace` and clears it only after the
+  whole note/edge/root op chain queues or the failed copy is
+  deleted; app.js `syncAllSpaces` filters marked spaces and
+  `syncOne` refuses them (reading the localStorage key
+  directly if gardens.js failed to load), so the 30s poll
+  cannot push a half-planted space another device would
+  discover, and a tab closed mid-plant leaves a local-only
+  partial that never syncs (delete it locally to discard).
+  Regression checks: marker held from shell through every op
+  and cleared on success/failure, persisted marker read,
+  stub+live myList hidden inclusion/unpublish, and app-shell
+  sync exclusion, in `tests/gardens.test.cjs` and
+  `tests/app.test.cjs`. No AWS deploy.
