@@ -34,3 +34,13 @@ owner deploy handoff.
 ```sh
 node tests/run-all.cjs
 ```
+
+## Public gardens
+
+Below the app shell, the public gardens section
+(`public/js/gardens.js`) offers signed-out browse/search,
+read-only garden pages, publish/unpublish, plant-a-copy,
+reporting and admin hide/restore. Until the gardens backend
+transport is wired up it runs against a clearly labelled local
+demo stub and nothing leaves the device. See `NOTES.md`
+(board #721) for the transport contract.
