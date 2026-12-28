@@ -31,6 +31,19 @@
  * 'publishing' claim (crashed first publish) completes to
  * 'published' on the owner's retry. Unpublish deletes
  * the public records only; the private space is untouched.
+ * A publisher ban hides every published garden the owner has,
+ * not only the named one. SearchToken cleanup survives a
+ * crash mid-republish: the incoming postings not already in
+ * the row's manifest are stored as pendingTokenDeltaJson
+ * before replaceTokens runs, so a
+ * retry (or unpublish) deletes the crashed attempt's postings
+ * as well as the committed manifest's, and search only counts
+ * postings listed in the garden's committed manifest, so an
+ * orphaned posting row is never searchable. A retry first
+ * pre-deletes the prior attempt's pending-only postings that
+ * neither the committed manifest nor the new snapshot keeps,
+ * before overwriting the pending delta, so a second crash
+ * after that store cannot orphan the first attempt's rows.
  */
 
 import { createHash } from 'node:crypto';
@@ -57,6 +70,15 @@ export const MAX_POSTINGS_PER_GARDEN = 3000;
 // bound are dropped lowest-signal-first, never written, so the
 // manifest always matches the SearchToken rows that exist.
 export const MAX_TOKEN_MANIFEST_BYTES = 256 * 1024;
+// The pending delta (incoming postings not in the row's current
+// manifest, stored before replaceTokens for crash cleanup)
+// rides on the same garden row as the committed manifest, so
+// it gets its own smaller budget: 256KiB manifest + 96KiB
+// delta + ~2KiB of capped meta stays under DynamoDB's 400KiB
+// item limit. Postings past the delta budget are trimmed
+// lowest-signal-first, never written, so every written posting
+// is always named by the committed manifest or the delta.
+export const MAX_PENDING_TOKEN_DELTA_BYTES = 96 * 1024;
 export const MAX_POSTINGS_PER_TOKEN = 200;
 export const MAX_SEARCH_RESULTS = 50;
 export const MAX_BROWSE_RESULTS = 50;
@@ -330,17 +352,39 @@ export function buildPostings(garden, notes) {
  * cannot keep the garden row under DynamoDB's item limit.
  */
 export function boundPostingsByManifestBytes(postings, maxBytes) {
+  return boundPostingsForPublish(postings, maxBytes, new Set(), Infinity).kept;
+}
+
+/*
+ * Publish-time bound: keep postings (highest-signal first)
+ * while both the committed manifest and the pending delta —
+ * kept postings whose key is not in baseKeys, the manifest
+ * currently on the garden row — fit their byte budgets. A
+ * posting that fits the manifest but not the delta is skipped
+ * (a later, shorter entry may still fit); postings already in
+ * the base manifest cost no delta bytes. Returns the kept
+ * postings and the delta entries to store as pending.
+ */
+export function boundPostingsForPublish(postings, maxBytes, baseKeys, pendingMaxBytes) {
   const encoder = new TextEncoder();
   const kept = [];
+  const pending = [];
   let bytes = 2; // '[' + ']'
+  let pendingBytes = 2;
   for (const posting of postings) {
-    const entry = JSON.stringify({ token: posting.token, postingKey: posting.postingKey });
-    const entryBytes = encoder.encode(entry).length + (kept.length ? 1 : 0); // comma
-    if (bytes + entryBytes > maxBytes) break;
-    bytes += entryBytes;
+    const entry = { token: posting.token, postingKey: posting.postingKey };
+    const entryBytes = encoder.encode(JSON.stringify(entry)).length;
+    const manifestCost = entryBytes + (kept.length ? 1 : 0); // comma
+    if (bytes + manifestCost > maxBytes) break;
+    const isDelta = !baseKeys.has(posting.token + '|' + posting.postingKey);
+    const pendingCost = isDelta ? entryBytes + (pending.length ? 1 : 0) : 0;
+    if (pendingBytes + pendingCost > pendingMaxBytes) continue;
+    bytes += manifestCost;
+    pendingBytes += pendingCost;
     kept.push(posting);
+    if (isDelta) pending.push(entry);
   }
-  return kept;
+  return { kept, pending };
 }
 
 /*
@@ -419,6 +463,33 @@ function normalizeCallerIp(ip) {
   return typeof last === 'string' ? last : '';
 }
 
+// Token manifest fields are JSON arrays of {token, postingKey}.
+// A malformed/absent manifest reads as empty rather than
+// crashing publish/unpublish/search cleanup paths.
+function parsePostings(json) {
+  try {
+    const parsed = JSON.parse(json || '[]');
+    return Array.isArray(parsed)
+      ? parsed.filter((p) => p && typeof p.token === 'string' && typeof p.postingKey === 'string')
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+// Union of posting lists, deduped by SearchToken key: a batch
+// delete carrying the same key twice is a DynamoDB validation
+// error, and committed/pending manifests overlap by design.
+function unionPostings(...lists) {
+  const byKey = new Map();
+  for (const list of lists) {
+    for (const posting of list) {
+      byKey.set(posting.token + '|' + posting.postingKey, posting);
+    }
+  }
+  return [...byKey.values()];
+}
+
 function isAdmin(caller) {
   return Boolean(caller && Array.isArray(caller.groups) && caller.groups.includes('Admins'));
 }
@@ -437,6 +508,8 @@ function requireAdmin(caller) {
  *   updateGardenStatus(id, status, updatedAt, expectedStatus?)
  *     -> bool updated (touches only status/browseKey/updatedAt;
  *     expectedStatus, when given, must still match),
+ *   updateGardenPendingTokens(id, pendingJson) -> bool updated
+ *     (field-only pendingTokenDeltaJson; row must exist),
  *   deleteGarden(id),
  *   listPublished(limit), listByOwner(ownerId),
  *   listAllGardens(limit, startKey?) -> { items, nextKey }
@@ -537,15 +610,54 @@ export function createGardenService({ store, getSpace, getHeadSeq, now, blocklis
           ? 'hidden'
           : 'published',
       tokenPostingsJson: '[]',
+      // Cleared in the same final put that commits the new
+      // manifest: pending only ever names an in-flight attempt.
+      pendingTokenDeltaJson: '[]',
     };
-    const postings = boundPostingsByManifestBytes(
-      buildPostings(garden, snapshot.notes),
-      MAX_TOKEN_MANIFEST_BYTES
+    // Cleanup set is the committed manifest plus any pending
+    // delta a crashed attempt left behind: its postings may
+    // already be written even though the garden row never
+    // committed them, and the old manifest alone would orphan
+    // every posting the crashed snapshot added.
+    const committedPostings = existing ? parsePostings(existing.tokenPostingsJson) : [];
+    const priorPendingPostings = existing
+      ? parsePostings(existing.pendingTokenDeltaJson)
+      : [];
+    const oldPostings = existing
+      ? unionPostings(committedPostings, priorPendingPostings)
+      : [];
+    // The pending delta stored before replaceTokens is measured
+    // against the manifest the row will hold at that moment:
+    // the committed manifest on a republish, or this attempt's
+    // own manifest on a first publish (the claim row below
+    // already carries it, so the delta is empty). Bound the
+    // kept postings by both budgets so the row never exceeds
+    // DynamoDB's item limit mid-publish.
+    const baseKeys = new Set(
+      committedPostings.map((p) => p.token + '|' + p.postingKey)
     );
+    const bounded = boundPostingsForPublish(
+      buildPostings(garden, snapshot.notes),
+      MAX_TOKEN_MANIFEST_BYTES,
+      existing ? baseKeys : new Set(),
+      existing ? MAX_PENDING_TOKEN_DELTA_BYTES : Infinity
+    );
+    const postings = bounded.kept;
+    // Prior pending-only postings this attempt does not keep:
+    // named by neither the committed manifest (which survives
+    // until the final put) nor the new pending delta (kept
+    // postings outside the committed manifest), so overwriting
+    // pendingTokenDeltaJson would drop the only durable record
+    // of them. They are pre-deleted below, before that store.
+    const keptKeys = new Set(postings.map((p) => p.token + '|' + p.postingKey));
+    const stalePriorPending = priorPendingPostings.filter((p) => {
+      const key = p.token + '|' + p.postingKey;
+      return !baseKeys.has(key) && !keptKeys.has(key);
+    });
     garden.tokenPostingsJson = JSON.stringify(
       postings.map((p) => ({ token: p.token, postingKey: p.postingKey }))
     );
-    const oldPostings = existing ? JSON.parse(existing.tokenPostingsJson || '[]') : [];
+    const pendingDeltaJson = existing ? JSON.stringify(bounded.pending) : '[]';
     if (!existing) {
       // Claim the slug conditionally before writing the copy: two
       // owners racing for one slug cannot both pass the existence
@@ -568,6 +680,33 @@ export function createGardenService({ store, getSpace, getHeadSeq, now, blocklis
     // garden row is the commit point for updatedAt/publishedSeq.
     await store.replaceNotes(slug, snapshot.notes);
     await store.replaceEdges(slug, snapshot.edges);
+    // Pre-delete the prior attempt's stale pending-only
+    // postings before overwriting its delta: a crash after the
+    // store below but before replaceTokens deletes the
+    // committed+pending union would otherwise orphan them
+    // (unsearchable via manifest reconciliation, but never
+    // deleted by a later retry/unpublish). A crash or failure
+    // during this delete leaves the old delta on the row, so
+    // the retry/unpublish cleanup still names every row that
+    // may exist; deleting an already-deleted key is a no-op.
+    // These postings are outside the committed manifest, so
+    // removing them cannot change what search returns.
+    if (stalePriorPending.length) {
+      await store.deleteTokens(stalePriorPending);
+    }
+    // Persist this attempt's pending delta before touching
+    // SearchToken rows (field-only, so a moderation transition
+    // that landed during the copy is untouched; a row deleted
+    // mid-publish fails here instead of collecting token rows).
+    // A crash after replaceTokens then leaves the delta behind
+    // for the retry/unpublish cleanup above, instead of
+    // orphaning this snapshot's postings.
+    const pendingStored = await store.updateGardenPendingTokens(
+      slug, pendingDeltaJson
+    );
+    if (!pendingStored) {
+      throw codedError('CONFLICT', 'garden changed during publish; retry');
+    }
     await store.replaceTokens(slug, postings, oldPostings);
     // Preserve current moderation state at the final write: an
     // admin hide, report auto-hide or publisher ban that landed
@@ -635,7 +774,15 @@ export function createGardenService({ store, getSpace, getHeadSeq, now, blocklis
     if (!hidden) throw codedError('NOT_FOUND', 'no such garden');
     await store.deleteNotes(slug);
     await store.deleteEdges(slug);
-    await store.deleteTokens(JSON.parse(garden.tokenPostingsJson || '[]'));
+    // Committed plus pending delta: a crashed republish's
+    // postings are deleted too, not left searchable after
+    // unpublish.
+    await store.deleteTokens(
+      unionPostings(
+        parsePostings(garden.tokenPostingsJson),
+        parsePostings(garden.pendingTokenDeltaJson)
+      )
+    );
     await store.deleteReports(slug);
     await store.deleteGarden(slug);
     return { slug, deleted: true };
@@ -678,10 +825,37 @@ export function createGardenService({ store, getSpace, getHeadSeq, now, blocklis
       // Hidden/unpublished gardens are excluded server-side even
       // though their postings may still exist (restore needs them).
       if (!garden || garden.status !== 'published') continue;
+      // Manifest reconciliation: only postings in the garden's
+      // committed manifest count. A posting row orphaned by a
+      // crashed republish (written, never committed, and not
+      // yet cleaned up by a retry) must not make the garden
+      // searchable for a token its current snapshot lacks, nor
+      // inflate its score/matched notes. Every query token must
+      // still match through a committed posting.
+      const manifest = new Set(
+        parsePostings(garden.tokenPostingsJson).map(
+          (p) => p.token + '|' + p.postingKey
+        )
+      );
+      let score = 0;
+      let tokensMatched = 0;
+      const matchedNoteIds = new Set();
+      for (const postings of perToken) {
+        let tokenScore = 0;
+        for (const posting of postings.slice(0, MAX_POSTINGS_PER_TOKEN)) {
+          if (posting.gardenId !== entry.gardenId) continue;
+          if (!manifest.has(posting.token + '|' + posting.postingKey)) continue;
+          tokenScore += posting.weight;
+          if (posting.noteId) matchedNoteIds.add(posting.noteId);
+        }
+        if (tokenScore > 0) tokensMatched += 1;
+        score += Math.min(tokenScore, 25);
+      }
+      if (tokensMatched !== perToken.length) continue;
       results.push({
         garden: publicGarden(garden),
-        score: entry.score,
-        matchedNoteIds: [...entry.matchedNoteIds].slice(0, 20),
+        score,
+        matchedNoteIds: [...matchedNoteIds].slice(0, 20),
         updatedAt: garden.updatedAt,
       });
     }
@@ -893,9 +1067,35 @@ export function createGardenService({ store, getSpace, getHeadSeq, now, blocklis
       // publishGarden's own isBanned check (which runs after
       // this setBanned) hides it instead. A deleted or already
       // hidden row is left exactly as it is.
-      await store.updateGardenStatus(
-        slug, 'hidden-admin', clock().toISOString(), 'published'
-      );
+      //
+      // The ban is on the publisher, so every published garden
+      // the owner has is hidden, not only the named one (the
+      // owner's other gardens must not stay guest-visible).
+      // Enumeration pages the whole garden scan filtering by
+      // ownerId instead of the owner-index GSI: the GSI is
+      // eventually consistent (a just-published non-named
+      // garden could be missing and stay guest-visible until
+      // the ban is re-run) and capped, while the handler's
+      // scan is strongly consistent. A ban is a rare admin
+      // action, so the full scan is the right trade. The named
+      // slug is still included explicitly. Gardens still
+      // 'publishing' are covered by publishGarden's isBanned
+      // checks, as above; already-hidden rows keep their
+      // moderation state.
+      const ids = new Set([slug]);
+      let startKey;
+      do {
+        const page = await store.listAllGardens(200, startKey);
+        for (const row of page.items || []) {
+          if (row && row.ownerId === garden.ownerId) ids.add(row.id);
+        }
+        startKey = page.nextKey;
+      } while (startKey);
+      for (const id of ids) {
+        await store.updateGardenStatus(
+          id, 'hidden-admin', clock().toISOString(), 'published'
+        );
+      }
     }
     const current = await store.getGarden(slug);
     if (!current) throw codedError('NOT_FOUND', 'no such garden');
