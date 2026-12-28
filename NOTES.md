@@ -444,6 +444,45 @@ this command is the check of record and PRs quote its output.
   checks in `tests/app.test.cjs` (8 checks; oversized
   title/body/space-name queue no op, at-limit and later valid
   edits still queue). The #700/#702/#704 fixes are unchanged.
+- 2026-12-28 (board #720, P2 gardens backend): `amplify/**`
+  gardens lane. Publish is a copy, never a view: client sends a
+  contract-v1 space snapshot to `publishGarden(spaceId, slug,
+  title, blurb, tags, displayName, snapshot)`; the gardens
+  Lambda checks Space ownership (sub), verified email, quotas
+  (10 gardens/account, 20 publishes/day), caps (500 notes,
+  2000 edges, 512KB snapshot, note body 20k) and the operator
+  blocklist (`GARDEN_BLOCKLIST` deploy env), whitelists
+  public-safe note/edge fields (no ownerId/spaceId/email/
+  tombstones/extras) into raw internal tables `PublicGarden`
+  (id = slug first-come, browse/owner GSIs), `PublicNote`,
+  `PublicEdge`, `SearchToken`, `Report`, `GardenQuota` — no
+  GraphQL model surface. Guest ops are exactly `browseGardens`
+  / `searchGardens` / `getGarden` / `reportGarden`
+  (identity-pool IAM, no API key); hidden gardens are excluded
+  server-side (`browseKey`, status filter in search/get) and
+  guest projections carry display name only. Search is token
+  postings (stopwords, field weights title 10/tag 8/noteTitle
+  5/blurb 3/displayName 2/noteBody 1, ≤3000 postings/garden,
+  ≤200/token, ≤50 results, all query tokens must match).
+  `getGarden` returns `{garden, notes[], edges[]}` JSON copies
+  for plant-a-copy; `myGardens` adds `spaceId` for the owner.
+  Reports dedupe by distinct reporter (account, or hashed
+  source IP only for guests — the client `reporterToken` is
+  accepted for compatibility but never identity, and a missing
+  IP is one shared bucket; 20/day) and auto-hide at 3;
+  Admins-group
+  `adminListGardens`/`adminHideGarden`/`adminRestoreGarden`/
+  `adminSetPublisherBan` (restore clears reports, re-publish
+  never unhides, ban hides + blocks publish); unpublish first
+  transitions the garden to non-public `unpublishing`
+  (field-only) and only then deletes public records, so a
+  mid-delete failure never leaves a partial snapshot
+  guest-visible and a retry completes it. Rules in
+  `amplify/functions/shared/gardens-core.mjs`, pinned by
+  `tests/gardens-backend.test.cjs`; deploy/verify handoff
+  (Admins group, blocklist env, takedown email, signed-out
+  checks) in `amplify/README.md`. Frontend lanes #721/#722
+  build against these operation names/shapes.
 
 ## Public gardens: snapshot + plant-a-copy (board #722)
 
@@ -540,3 +579,120 @@ content edits ship as a PR here, then the publish step re-runs.
   id remap, attribution, caps, malformed refusal, prototype ids,
   seeds). No UI or backend wiring in this lane; seeds publish at
   deploy per the step above.
+- 2026-12-28 (board #739, Codex P1+P2s on PR #12): gardens-core
+  moderation races. Publish's final write re-reads the garden
+  row and preserves its current status, so an admin hide,
+  report auto-hide or ban landing during the snapshot copy is
+  not overwritten back to published (a ban landing mid-publish
+  ends hidden-admin; a row deleted mid-publish is not
+  resurrected); a leftover `publishing` claim completes to
+  published on retry instead of staying hidden. `browseGardens`
+  rechecks browse-GSI candidates against the current row
+  (mirroring search), so a stale index row cannot surface a
+  hidden/unpublished summary. `tokenPostingsJson` is bounded to
+  256KiB (`MAX_TOKEN_MANIFEST_BYTES`, postings trimmed
+  lowest-signal-first and never written, manifest matches the
+  SearchToken rows) so an in-caps snapshot with long note ids
+  cannot push the garden row past DynamoDB's 400KiB item limit.
+  Regression checks in `tests/gardens-backend.test.cjs`
+  (17 checks). Branch updated with main `d2bf2ef` by merge
+  (no force-push); NOTES.md kept both the #720 backend entry
+  and the #722 snapshot section.
+- 2026-12-28 (board #742, advisory P1 + Codex P2 on PR #12):
+  gardens moderation writes are conditional. Publish's final
+  put is conditioned on the ownerId/status/updatedAt just
+  re-read (`putGardenIfUnchanged`) and retries on a concurrent
+  change, so a hide/auto-hide/ban landing between re-read and
+  put is preserved, never overwritten by the stale full row;
+  report auto-hide and admin hide/restore/ban are field-only
+  updates (`updateGardenStatus`: status/browseKey/updatedAt,
+  auto-hide conditioned on still-published), so they never
+  revert a concurrent republish's manifest/title and never
+  resurrect a deleted row. No unconditional full-row garden put
+  remains. Derived edge keys (`kind:fromId:toId`, the
+  PublicEdge sort key) are validated to at most 1024 UTF-8
+  bytes (`MAX_EDGE_KEY_BYTES`) in `sanitizeSnapshot`, before
+  any publish writes. Regression checks in
+  `tests/gardens-backend.test.cjs` (21 checks).
+- 2026-12-28 (board #750, advisory #747 P1 on PR #12):
+  `adminSetPublisherBan` decides its hide after `setBanned`,
+  not from the pre-ban read. A ban starting while a first
+  publish was still `publishing`, with the flag landing after
+  publish's post-put `isBanned` check, previously left a banned
+  publisher's garden `published`/`browseKey=published`; now the
+  ban follows `setBanned` with a field-only
+  `updateGardenStatus('hidden-admin', expectedStatus:
+  'published')`, so the hide wins on either side of publish's
+  final put (still-`publishing` rows are hidden by publish's
+  own post-`setBanned` check), and deleted/already-hidden rows
+  are untouched. The ban returns a re-read admin view
+  (`NOT_FOUND` if the row was deleted mid-ban). Gated-store
+  regression check forces that exact interleaving in
+  `tests/gardens-backend.test.cjs` (22 checks).
+- 2026-12-28 (board #754, Codex P1+P2 on PR #12): guest
+  reporter identity and unpublish ordering. Guest reports now
+  key on the hashed AppSync-observed source IP only
+  (`identity.sourceIp` in `callerFromEvent`; the spoofable
+  `x-forwarded-for` header is never consulted and is not a
+  fallback): the client-supplied `reporterToken` is still
+  accepted for frontend compatibility but is never identity
+  and no longer required, so rotating it cannot mint distinct
+  reporters toward dedupe, the 20/day limit, or the 3-report
+  auto-hide; a missing IP is one shared bucket. `unpublishGarden`
+  first makes a field-only status transition to non-public
+  `unpublishing` (`browseKey=hidden`, excluded from
+  browse/search/guest-get) before deleting notes/edges/tokens/
+  reports and the garden row, so a mid-delete failure never
+  leaves a published garden with an incomplete snapshot
+  guest-visible, and a retry re-runs the sequence to
+  completion. Regression checks pin same-IP rotating tokens =
+  1 reporter/no auto-hide, 3 distinct IPs auto-hide, no-IP
+  shared bucket, and unpublish failure staying non-public
+  until the retry completes, in
+  `tests/gardens-backend.test.cjs` (24 checks).
+- 2026-12-28 (board #757, Codex P1+P2 + advisory #756 P2 on
+  PR #12): guest `sourceIp`, restore guard, moderation
+  pagination. AppSync reports `identity.sourceIp` as an array
+  for identity-pool IAM guest requests; `callerFromEvent` now
+  normalizes it to the final entry only (earlier entries can be
+  client-controlled forwarded-for values; plain string still
+  accepted, missing/empty/non-string is the shared no-IP
+  bucket, never a forwarded-header fallback), and
+  gardens-core repeats the normalization before hashing so a
+  raw array can never throw in `reportGarden` or mint a
+  reporter from a spoofable entry. `adminRestoreGarden` only
+  restores `hidden-auto`/`hidden-admin` rows: a transitional
+  `publishing`/`unpublishing` (or already `published`) row is
+  refused with `CONFLICT`, and the field-only transition is
+  conditioned on the status just read, so an unpublish
+  starting mid-restore wins instead of a partially deleted
+  snapshot being re-published. `adminListGardens` pages the
+  whole garden scan (`listAllGardens(limit, startKey)` ->
+  `{items, nextKey}`, 200 evaluated per page) filtering as it
+  goes and keeping only the newest `limit` matches, so a
+  hidden garden beyond the first 200 scanned rows still
+  reaches the moderation queue with the existing
+  newest-first limit semantics. Regression checks pin array
+  sourceIp dedupe (rotating earlier entries, string-form
+  match, empty-array shared bucket), restore rejecting
+  publishing/unpublishing/published incl. a mid-restore flip,
+  and a moderation match beyond 200 rows, in
+  `tests/gardens-backend.test.cjs` (27 checks).
+- 2026-12-28 (board #759, Codex P1+P2 + advisory #758 P2 on
+  PR #12): token reserved-word alias + admin hide transitional
+  guard. The DynamoDB `queryToken` key condition now aliases
+  the reserved word (`#token = :token`,
+  `ExpressionAttributeNames: { '#token': 'token' }`); unaliased
+  `token = :token` would ValidationException every production
+  `searchGardens` call, and the in-memory tests bypass DynamoDB
+  expression parsing, so the handler expression is string-pinned
+  in the schema-pins check. `adminHideGarden` only hides a
+  settled `published`/`hidden-auto`/`hidden-admin` row: hiding
+  a transitional `publishing`/`unpublishing` row is refused
+  with `CONFLICT` instead of converting its partially
+  written/deleted snapshot to restorable `hidden-admin`, which
+  would have defeated the #757 restore guard. Regression check
+  pins failed unpublish -> hide rejected -> restore still
+  rejected (owner retry then completes), `publishing` hide
+  rejected, and settled states still hiding, in
+  `tests/gardens-backend.test.cjs` (28 checks).
