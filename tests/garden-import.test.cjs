@@ -383,4 +383,35 @@ check('re-publishing a planted copy keeps the attribution chain', () => {
   assert.ok(bodies.some((body) => /seed collection/.test(body)));
 });
 
+check('derived attribution stays within cap for long valid titles (board #735)', () => {
+  const space = sampleSpace();
+  space.name = 'x'.repeat(500);
+  const built = Gardens.snapshotFromSpace(space, {
+    author: { displayName: 'Alice' },
+  });
+  assert.equal(built.ok, true, JSON.stringify(built.problems));
+  assert.ok(built.snapshot.attribution.length <= Gardens.LIMITS.maxAttributionChars);
+  assert.match(built.snapshot.attribution, /Alice/);
+  assert.deepEqual(Gardens.validateSnapshot(built.snapshot), []);
+  // Even max title + max author derives a valid line.
+  const line = Gardens.attributionLine({
+    title: 'y'.repeat(Gardens.LIMITS.maxTitleChars),
+    author: { displayName: 'z'.repeat(Gardens.LIMITS.maxAuthorChars) },
+  });
+  assert.ok(line.length <= Gardens.LIMITS.maxAttributionChars, line.length);
+});
+
+check('non-string rootId is refused whole, never throws (board #735)', () => {
+  const snap = sampleSnapshot();
+  for (const rootId of [{ toString: 'bad' }, 42, true, ['root']]) {
+    const bad = Object.assign({}, snap, { rootId });
+    let problems;
+    assert.doesNotThrow(() => { problems = Gardens.validateSnapshot(bad); });
+    assert.ok(problems.some((p) => /rootId/.test(p)), JSON.stringify(problems));
+    const result = Gardens.plantCopy(bad);
+    assert.equal(result.ok, false);
+    assert.equal(result.space, undefined, 'no partial space');
+  }
+});
+
 console.log(`garden-import.test.cjs: ${checks} checks passed`);
