@@ -750,6 +750,8 @@
       membersFailures: 0,    // consecutive members() failures
                              // or me-less loads, for retry
       membersRetryAt: 0,     // next membership retry time
+      acceptEmail: '',       // half-typed invite-accept email,
+                             // kept across retry re-renders
     };
 
     function membersById() {
@@ -1093,6 +1095,10 @@
       email.type = 'email';
       email.placeholder = 'Invited email (demo stub only)';
       email.setAttribute('aria-label', 'Invited email');
+      email.value = state.acceptEmail;
+      email.addEventListener('input', function () {
+        state.acceptEmail = email.value;
+      });
       if (transport && transport.live) email.hidden = true;
       panel.appendChild(email);
       panel.appendChild(button('Accept invite', function () {
