@@ -103,13 +103,77 @@ const store = {
       throw err;
     }
   },
-  async putGarden(garden: any) {
-    await doc.send(
-      new PutCommand({
-        TableName: tables.garden,
-        Item: { __typename: 'PublicGarden', ...garden },
-      })
-    );
+  async putGardenIfUnchanged(garden: any, expected: any) {
+    // Publish's final write, conditioned on the row still being
+    // the one just re-read: a moderation transition (or any
+    // write) landing in between fails the condition so the core
+    // re-reads and preserves the current status instead of
+    // overwriting it with a stale full row. 'status' is a
+    // DynamoDB reserved word, hence the attribute name.
+    const values: any = {
+      ':expectedOwnerId': expected.ownerId,
+      ':expectedStatus': expected.status,
+    };
+    let condition = 'ownerId = :expectedOwnerId AND #status = :expectedStatus';
+    if (expected.updatedAt === undefined || expected.updatedAt === null) {
+      condition += ' AND attribute_not_exists(updatedAt)';
+    } else {
+      condition += ' AND updatedAt = :expectedUpdatedAt';
+      values[':expectedUpdatedAt'] = expected.updatedAt;
+    }
+    try {
+      await doc.send(
+        new PutCommand({
+          TableName: tables.garden,
+          Item: { __typename: 'PublicGarden', ...garden },
+          ConditionExpression: condition,
+          ExpressionAttributeNames: { '#status': 'status' },
+          ExpressionAttributeValues: values,
+        })
+      );
+      return true;
+    } catch (err: any) {
+      if (err && err.name === 'ConditionalCheckFailedException') return false;
+      throw err;
+    }
+  },
+  async updateGardenStatus(
+    id: string,
+    status: string,
+    updatedAt: string,
+    expectedStatus?: string
+  ) {
+    // Moderation transitions touch only the moderation fields,
+    // so a concurrent republish's manifest/title survive; the
+    // row must still exist (no resurrection after unpublish)
+    // and, when expectedStatus is given, still hold it.
+    const values: any = {
+      ':status': status,
+      ':browseKey': status === 'published' ? 'published' : 'hidden',
+      ':updatedAt': updatedAt,
+    };
+    let condition = 'attribute_exists(id)';
+    if (expectedStatus !== undefined) {
+      condition += ' AND #status = :expectedStatus';
+      values[':expectedStatus'] = expectedStatus;
+    }
+    try {
+      await doc.send(
+        new UpdateCommand({
+          TableName: tables.garden,
+          Key: { id },
+          UpdateExpression:
+            'SET #status = :status, browseKey = :browseKey, updatedAt = :updatedAt',
+          ConditionExpression: condition,
+          ExpressionAttributeNames: { '#status': 'status' },
+          ExpressionAttributeValues: values,
+        })
+      );
+      return true;
+    } catch (err: any) {
+      if (err && err.name === 'ConditionalCheckFailedException') return false;
+      throw err;
+    }
   },
   async deleteGarden(id: string) {
     await doc.send(new DeleteCommand({ TableName: tables.garden, Key: { id } }));

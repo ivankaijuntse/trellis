@@ -592,3 +592,19 @@ content edits ship as a PR here, then the publish step re-runs.
   (17 checks). Branch updated with main `d2bf2ef` by merge
   (no force-push); NOTES.md kept both the #720 backend entry
   and the #722 snapshot section.
+- 2026-12-28 (board #742, advisory P1 + Codex P2 on PR #12):
+  gardens moderation writes are conditional. Publish's final
+  put is conditioned on the ownerId/status/updatedAt just
+  re-read (`putGardenIfUnchanged`) and retries on a concurrent
+  change, so a hide/auto-hide/ban landing between re-read and
+  put is preserved, never overwritten by the stale full row;
+  report auto-hide and admin hide/restore/ban are field-only
+  updates (`updateGardenStatus`: status/browseKey/updatedAt,
+  auto-hide conditioned on still-published), so they never
+  revert a concurrent republish's manifest/title and never
+  resurrect a deleted row. No unconditional full-row garden put
+  remains. Derived edge keys (`kind:fromId:toId`, the
+  PublicEdge sort key) are validated to at most 1024 UTF-8
+  bytes (`MAX_EDGE_KEY_BYTES`) in `sanitizeSnapshot`, before
+  any publish writes. Regression checks in
+  `tests/gardens-backend.test.cjs` (21 checks).

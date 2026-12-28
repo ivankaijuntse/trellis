@@ -22,8 +22,12 @@
  * report rows so a restored garden is not one report from
  * re-hiding. Re-publishing a hidden garden updates its snapshot
  * but never unhides it (moderation evasion), including a hide
- * or ban that lands mid-republish: the final write re-reads
- * and preserves the current moderation status. A leftover
+ * or ban that lands mid-republish: the final write is
+ * conditioned on the status/updatedAt it re-read (retrying on
+ * a concurrent change) and preserves the current moderation
+ * status, and moderation transitions update only
+ * status/browseKey/updatedAt so they never revert a concurrent
+ * republish's manifest. A leftover
  * 'publishing' claim (crashed first publish) completes to
  * 'published' on the owner's retry. Unpublish deletes
  * the public records only; the private space is untouched.
@@ -57,6 +61,11 @@ export const MAX_POSTINGS_PER_TOKEN = 200;
 export const MAX_SEARCH_RESULTS = 50;
 export const MAX_BROWSE_RESULTS = 50;
 export const MAX_QUERY_TOKENS = 8;
+// Derived edge ids (kind:fromId:toId) are the PublicEdge sort
+// key; DynamoDB caps sort keys at 1024 UTF-8 bytes, and two
+// 200-char multibyte note ids can exceed that, so the bound is
+// validated in sanitizeSnapshot, before any publish writes.
+export const MAX_EDGE_KEY_BYTES = 1024;
 
 const NOTE_COLORS = ['leaf', 'dew', 'petal', 'butter', 'lilac', 'clay'];
 const REPORT_REASONS = ['spam', 'abuse', 'copyright', 'other'];
@@ -222,8 +231,15 @@ export function sanitizeSnapshot(snapshot) {
     const key = JSON.stringify([raw.kind, fromId, toId]);
     if (edgeKeys.has(key)) continue;
     edgeKeys.add(key);
+    const edgeId = raw.kind + ':' + fromId + ':' + toId;
+    if (new TextEncoder().encode(edgeId).length > MAX_EDGE_KEY_BYTES) {
+      throw codedError(
+        'BAD_REQUEST',
+        'derived edge key exceeds ' + MAX_EDGE_KEY_BYTES + ' UTF-8 bytes'
+      );
+    }
     edges.push({
-      id: raw.kind + ':' + fromId + ':' + toId,
+      id: edgeId,
       kind: raw.kind,
       fromId,
       toId,
@@ -403,7 +419,12 @@ function requireAdmin(caller) {
 /*
  * Store interface (all async):
  *   getGarden(id), createGarden(garden) -> bool claimed,
- *   putGarden(garden), deleteGarden(id),
+ *   putGardenIfUnchanged(garden, expected) -> bool written
+ *     (conditional on expected ownerId/status/updatedAt),
+ *   updateGardenStatus(id, status, updatedAt, expectedStatus?)
+ *     -> bool updated (touches only status/browseKey/updatedAt;
+ *     expectedStatus, when given, must still match),
+ *   deleteGarden(id),
  *   listPublished(limit), listByOwner(ownerId), listAllGardens(limit),
  *   replaceNotes(gardenId, notes), listNotes(gardenId), deleteNotes(gardenId),
  *   replaceEdges(gardenId, edges), listEdges(gardenId), deleteEdges(gardenId),
@@ -537,23 +558,44 @@ export function createGardenService({ store, getSpace, getHeadSeq, now, blocklis
     // admin hide, report auto-hide or publisher ban that landed
     // while the snapshot copy was being replaced must not be
     // overwritten back to 'published' by the status captured
-    // before those writes. A 'publishing' claim row completes to
-    // 'published'; a row deleted mid-publish (concurrent
-    // unpublish) is not resurrected.
-    const current = await store.getGarden(slug);
-    if (!current || current.ownerId !== caller.userId) {
-      throw codedError('CONFLICT', 'garden changed during publish; retry');
+    // before those writes. The put is conditioned on the
+    // status/updatedAt just re-read, so a moderation change
+    // landing between that re-read and the put fails the
+    // condition instead of being overwritten; retrying re-reads
+    // and preserves the new status. A 'publishing' claim row
+    // completes to 'published'; a row deleted mid-publish
+    // (concurrent unpublish) is not resurrected.
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const current = await store.getGarden(slug);
+      if (!current || current.ownerId !== caller.userId) {
+        throw codedError('CONFLICT', 'garden changed during publish; retry');
+      }
+      garden.status =
+        current.status === 'publishing' ? 'published' : current.status;
+      if (garden.status === 'published' && (await store.isBanned(caller.userId))) {
+        // Ban landed during the copy (its hide only applies to a
+        // row that was already published when the ban was set).
+        garden.status = 'hidden-admin';
+      }
+      garden.browseKey = garden.status === 'published' ? 'published' : 'hidden';
+      if (await store.putGardenIfUnchanged(garden, current)) {
+        if (garden.status === 'published' && (await store.isBanned(caller.userId))) {
+          // Ban flag landed after the check above but its hide
+          // saw a not-yet-published row and skipped: hide now,
+          // touching only the moderation fields. If a concurrent
+          // transition already changed the status, it wins.
+          const hidden = await store.updateGardenStatus(
+            slug, 'hidden-admin', clock().toISOString(), 'published'
+          );
+          if (hidden) {
+            garden.status = 'hidden-admin';
+            garden.browseKey = 'hidden';
+          }
+        }
+        return publicGarden(garden);
+      }
     }
-    garden.status =
-      current.status === 'publishing' ? 'published' : current.status;
-    if (garden.status === 'published' && (await store.isBanned(caller.userId))) {
-      // Ban landed during the copy (its hide only applies to a
-      // row that was already published when the ban was set).
-      garden.status = 'hidden-admin';
-    }
-    garden.browseKey = garden.status === 'published' ? 'published' : 'hidden';
-    await store.putGarden(garden);
-    return publicGarden(garden);
+    throw codedError('CONFLICT', 'garden changed during publish; retry');
   }
 
   async function unpublishGarden(caller, { slug }) {
@@ -693,15 +735,20 @@ export function createGardenService({ store, getSpace, getHeadSeq, now, blocklis
     let status = garden.status;
     let autoHidden = false;
     if (created && reports.length >= limits.autoHideAt && garden.status === 'published') {
-      status = 'hidden-auto';
-      autoHidden = true;
-      await store.putGarden(
-        Object.assign({}, garden, {
-          status,
-          browseKey: 'hidden',
-          updatedAt: at.toISOString(),
-        })
+      // Field-only transition conditioned on still-published:
+      // a republish that landed since the read above keeps its
+      // new manifest/title (never reverted to this stale row),
+      // and an admin hide that landed first is not overwritten
+      // to hidden-auto.
+      autoHidden = await store.updateGardenStatus(
+        slug, 'hidden-auto', at.toISOString(), 'published'
       );
+      if (autoHidden) {
+        status = 'hidden-auto';
+      } else {
+        const current = await store.getGarden(slug);
+        status = current ? current.status : status;
+      }
     }
     return { slug, status, reportCount: reports.length, autoHidden };
   }
@@ -732,18 +779,22 @@ export function createGardenService({ store, getSpace, getHeadSeq, now, blocklis
     validateSlug(slug);
     const garden = await store.getGarden(slug);
     if (!garden) throw codedError('NOT_FOUND', 'no such garden');
-    const updated = Object.assign({}, garden, {
-      status,
-      browseKey: status === 'published' ? 'published' : 'hidden',
-      updatedAt: clock().toISOString(),
-    });
-    await store.putGarden(updated);
+    // Field-only transition: a republish landing between the
+    // read above and this write keeps its new manifest/title;
+    // only the moderation fields change. A row deleted in the
+    // window is not resurrected.
+    const updated = await store.updateGardenStatus(
+      slug, status, clock().toISOString()
+    );
+    if (!updated) throw codedError('NOT_FOUND', 'no such garden');
     if (status === 'published') {
       // Restore clears reports: the garden starts clean instead
       // of re-hiding on the next single report.
       await store.deleteReports(slug);
     }
-    return adminGardenView(updated);
+    const current = await store.getGarden(slug);
+    if (!current) throw codedError('NOT_FOUND', 'no such garden');
+    return adminGardenView(current);
   }
 
   async function adminSetPublisherBan(caller, { slug, banned }) {

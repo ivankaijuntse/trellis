@@ -42,8 +42,27 @@ function makeStore() {
       gardens.set(garden.id, clone(garden));
       return true;
     },
-    async putGarden(garden) {
+    async putGardenIfUnchanged(garden, expected) {
+      const row = gardens.get(garden.id);
+      if (
+        !row ||
+        row.ownerId !== expected.ownerId ||
+        row.status !== expected.status ||
+        row.updatedAt !== expected.updatedAt
+      ) {
+        return false;
+      }
       gardens.set(garden.id, clone(garden));
+      return true;
+    },
+    async updateGardenStatus(id, status, updatedAt, expectedStatus) {
+      const row = gardens.get(id);
+      if (!row) return false;
+      if (expectedStatus !== undefined && row.status !== expectedStatus) return false;
+      row.status = status;
+      row.browseKey = status === 'published' ? 'published' : 'hidden';
+      row.updatedAt = updatedAt;
+      return true;
     },
     async deleteGarden(id) {
       gardens.delete(id);
@@ -599,6 +618,154 @@ async function main() {
     assert.strictEqual((await service.searchGardens({ q: 'fermentation' })).length, 1);
   });
 
+  await check('moderation landing between publish re-read and final put survives (conditional write)', async () => {
+    for (const landed of ['hidden-admin', 'hidden-auto']) {
+      const { service, store } = makeService();
+      await service.publishGarden(OWNER, publishArgs());
+      // Hide/auto-hide lands after publish's final re-read but
+      // before its put: the conditional put must fail, retry,
+      // and preserve the landed status with the new snapshot.
+      const put = store.putGardenIfUnchanged.bind(store);
+      let landedOnce = false;
+      store.putGardenIfUnchanged = async (garden, expected) => {
+        if (!landedOnce) {
+          landedOnce = true;
+          const row = store._gardens.get(garden.id);
+          row.status = landed;
+          row.browseKey = 'hidden';
+          row.updatedAt = '2026-12-28T12:00:01.000Z';
+        }
+        return put(garden, expected);
+      };
+      const republished = await service.publishGarden(
+        OWNER, publishArgs({ title: 'Republished Title' })
+      );
+      assert.strictEqual(republished.status, landed, landed + ' survives the final put');
+      const row = store._gardens.get('fermentation-garden');
+      assert.strictEqual(row.status, landed);
+      assert.strictEqual(row.browseKey, 'hidden');
+      assert.strictEqual(row.title, 'Republished Title', 'new snapshot still commits');
+      assert.strictEqual((await service.browseGardens({})).length, 0);
+    }
+  });
+
+  await check('republish between report read and auto-hide is not reverted to the stale row', async () => {
+    const { service, store } = makeService();
+    await service.publishGarden(OWNER, publishArgs());
+    const slug = 'fermentation-garden';
+    await service.reportGarden(GUEST, { slug, reason: 'spam', reporterToken: 'device-token-1' });
+    await service.reportGarden(
+      { ...GUEST, ip: '203.0.113.8' },
+      { slug, reason: 'spam', reporterToken: 'device-token-2' }
+    );
+    // Third report crosses the threshold; a republish with a new
+    // title/manifest lands after reportGarden read the row but
+    // before its auto-hide write.
+    const listReports = store.listReports.bind(store);
+    let republished = false;
+    store.listReports = async (gardenId) => {
+      if (!republished) {
+        republished = true;
+        const updated = snapshot();
+        updated.notes['note-1'].title = 'Vinegar basics';
+        await service.publishGarden(
+          OWNER,
+          publishArgs({ title: 'Pickling Garden', blurb: 'Vinegar notes', snapshot: updated })
+        );
+      }
+      return listReports(gardenId);
+    };
+    const result = await service.reportGarden(OTHER, { slug, reason: 'other' });
+    assert.strictEqual(result.autoHidden, true);
+    assert.strictEqual(result.status, 'hidden-auto');
+    const row = store._gardens.get(slug);
+    assert.strictEqual(row.status, 'hidden-auto');
+    assert.strictEqual(row.title, 'Pickling Garden', 'republish title not reverted');
+    assert.ok(
+      row.tokenPostingsJson.includes('vinegar'),
+      'republish manifest not reverted to the stale row'
+    );
+    assert.strictEqual((await service.browseGardens({})).length, 0);
+  });
+
+  await check('admin transition touches only moderation fields; stale expected status loses', async () => {
+    const { service, store } = makeService();
+    await service.publishGarden(OWNER, publishArgs());
+    const slug = 'fermentation-garden';
+    // Republish lands between adminSetStatus's read and write.
+    const update = store.updateGardenStatus.bind(store);
+    let landed = false;
+    store.updateGardenStatus = async (id, status, updatedAt, expectedStatus) => {
+      if (!landed) {
+        landed = true;
+        const row = store._gardens.get(id);
+        row.title = 'Concurrent Republish';
+        row.tokenPostingsJson = '[{"token":"vinegar","postingKey":"x"}]';
+      }
+      return update(id, status, updatedAt, expectedStatus);
+    };
+    const hidden = await service.adminHideGarden(ADMIN, { slug });
+    assert.strictEqual(hidden.status, 'hidden-admin');
+    assert.strictEqual(hidden.title, 'Concurrent Republish', 'manifest/title survive admin hide');
+    // Conditional transition with a stale expected status is a
+    // no-op, and a deleted row is never resurrected.
+    assert.strictEqual(
+      await store.updateGardenStatus(slug, 'hidden-auto', '2026-12-28T12:00:02.000Z', 'published'),
+      false
+    );
+    assert.strictEqual(store._gardens.get(slug).status, 'hidden-admin');
+    await store.deleteGarden(slug);
+    assert.strictEqual(
+      await store.updateGardenStatus(slug, 'published', '2026-12-28T12:00:03.000Z'),
+      false
+    );
+    assert.strictEqual(store._gardens.size, 0);
+  });
+
+  await check('derived edge key over 1024 UTF-8 bytes is refused before any writes', async () => {
+    const { service, store } = makeService();
+    // Two 200-char 3-byte note ids: kind:from:to is ~1208 bytes.
+    const fromId = '€'.repeat(200);
+    const toId = '€'.repeat(199) + 'x';
+    const bad = snapshot({
+      notes: {
+        [fromId]: { id: fromId, title: 'A', body: '' },
+        [toId]: { id: toId, title: 'B', body: '' },
+      },
+      links: [{ kind: 'branch', fromId, toId, tieNote: '' }],
+      rootId: fromId,
+    });
+    await assert.rejects(
+      service.publishGarden(OWNER, publishArgs({ snapshot: bad })),
+      /edge key exceeds 1024/
+    );
+    assert.strictEqual(store._gardens.size, 0, 'no slug claim written');
+    assert.strictEqual(store._notes.size, 0, 'no notes written');
+    assert.strictEqual(store._tokens.size, 0, 'no tokens written');
+    // Boundary: exactly 1024 bytes passes, one more byte fails.
+    // 'branch:' + ':' = 8; 200x3-byte = 600; 138x3-byte + 2 = 416.
+    const exactTo = '€'.repeat(138) + 'ab';
+    const exact = snapshot({
+      notes: {
+        [fromId]: { id: fromId, title: 'A', body: '' },
+        [exactTo]: { id: exactTo, title: 'B', body: '' },
+      },
+      links: [{ kind: 'branch', fromId, toId: exactTo, tieNote: '' }],
+      rootId: fromId,
+    });
+    assert.strictEqual(core.sanitizeSnapshot(exact).edges.length, 1);
+    const overTo = exactTo + 'x';
+    const over = snapshot({
+      notes: {
+        [fromId]: { id: fromId, title: 'A', body: '' },
+        [overTo]: { id: overTo, title: 'B', body: '' },
+      },
+      links: [{ kind: 'branch', fromId, toId: overTo, tieNote: '' }],
+      rootId: fromId,
+    });
+    assert.throws(() => core.sanitizeSnapshot(over), /edge key exceeds 1024/);
+  });
+
   await check('schema pins: guest only on public garden ops, no API key, Admins group', () => {
     const read = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
     const data = read('amplify/data/resource.ts');
@@ -614,6 +781,9 @@ async function main() {
     }
     const handler = read('amplify/functions/gardens/handler.ts');
     assert.ok(handler.includes('createGardenService'), 'handler runs the tested core');
+    assert.ok(handler.includes('putGardenIfUnchanged'), 'publish put is conditional');
+    assert.ok(handler.includes('updateGardenStatus'), 'moderation writes are field-only updates');
+    assert.ok(!handler.includes('async putGarden('), 'no unconditional full-row garden put');
     assert.ok(!handler.includes('publicApiKey'));
   });
 
