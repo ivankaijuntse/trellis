@@ -125,10 +125,54 @@ const store = {
       throw err;
     }
   },
-  async deleteMember(spaceId: string, userId: string) {
-    await doc.send(
-      new DeleteCommand({ TableName: tables.member, Key: { spaceId, userId } })
+  async deleteMember(spaceId: string, userId: string, options?: any) {
+    if (!options || !options.decrementMemberCount) {
+      await doc.send(
+        new DeleteCommand({ TableName: tables.member, Key: { spaceId, userId } })
+      );
+      return true;
+    }
+    // Atomic cap maintenance (board #814): delete the member
+    // row (conditioned on it still existing, so a concurrent
+    // double-remove cannot decrement twice) and decrement the
+    // per-space counter row in one transaction. If no counter
+    // row exists yet (cap never seeded), delete alone; an
+    // accept seeding concurrently from a list that still
+    // counted this member can then only overcount by one.
+    // False = the member row was already gone.
+    const counterKey = { spaceId, userId: options.memberCountUserId };
+    const counter: any = await doc.send(
+      new GetCommand({
+        TableName: tables.member, Key: counterKey, ConsistentRead: true,
+      })
     );
+    const items: any[] = [
+      {
+        Delete: {
+          TableName: tables.member,
+          Key: { spaceId, userId },
+          ConditionExpression: 'attribute_exists(spaceId)',
+        },
+      },
+    ];
+    if (counter.Item) {
+      items.push({
+        Update: {
+          TableName: tables.member,
+          Key: counterKey,
+          UpdateExpression: 'SET memberCount = memberCount - :one',
+          ConditionExpression: 'attribute_exists(memberCount)',
+          ExpressionAttributeValues: { ':one': 1 },
+        },
+      });
+    }
+    try {
+      await doc.send(new TransactWriteCommand({ TransactItems: items }));
+      return true;
+    } catch (err: any) {
+      if (err && err.name === 'TransactionCanceledException') return false;
+      throw err;
+    }
   },
   async createInvite(row: any, canonical: any) {
     // Atomic rotation (board #803): the invite row and the
@@ -245,7 +289,7 @@ const store = {
       );
     }
   },
-  async acceptInvite({ tokenHash, nowEpoch, member, expectedMember, canonical }: any) {
+  async acceptInvite({ tokenHash, nowEpoch, member, expectedMember, memberCap, canonical }: any) {
     // Single-use and rotation-safe, atomically: the invite row
     // is deleted only if it still exists and is unexpired at
     // transaction time, the canonical current-invite row must
@@ -303,6 +347,31 @@ const store = {
                 ...memberCondition(expectedMember),
               },
             },
+            ...(memberCap
+              ? [
+                  {
+                    Update: {
+                      TableName: tables.member,
+                      Key: {
+                        spaceId: memberCap.spaceId,
+                        userId: memberCap.userId,
+                      },
+                      UpdateExpression:
+                        'SET #typename = :typename, ' +
+                        'memberCount = if_not_exists(memberCount, :seed) + :one',
+                      ConditionExpression:
+                        'attribute_not_exists(memberCount) OR memberCount < :cap',
+                      ExpressionAttributeNames: { '#typename': '__typename' },
+                      ExpressionAttributeValues: {
+                        ':typename': 'SpaceMemberCount',
+                        ':seed': memberCap.seed,
+                        ':one': 1,
+                        ':cap': memberCap.max,
+                      },
+                    },
+                  },
+                ]
+              : []),
           ],
         })
       );

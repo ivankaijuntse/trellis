@@ -73,8 +73,22 @@ function makeStore() {
       members.set(key, clone(row));
       return true;
     },
-    async deleteMember(spaceId, userId) {
-      members.delete(spaceId + '|' + userId);
+    // Mirrors the adapter (board #814): with decrementMemberCount,
+    // the member delete (conditioned on the row still existing,
+    // so a double-remove cannot decrement twice) and the
+    // counter decrement land together; false = already gone.
+    async deleteMember(spaceId, userId, options) {
+      const key = spaceId + '|' + userId;
+      if (options && options.decrementMemberCount) {
+        if (!members.has(key)) return false;
+        members.delete(key);
+        const counterKey = spaceId + '|' + options.memberCountUserId;
+        const counter = members.get(counterKey);
+        if (counter) counter.memberCount -= 1;
+        return true;
+      }
+      members.delete(key);
+      return true;
     },
     // Transaction semantics (board #803): the invite row and
     // the canonical (spaceId, email) pointer land together or
@@ -123,7 +137,7 @@ function makeStore() {
         }
       }
     },
-    async acceptInvite({ tokenHash, nowEpoch, member, expectedMember, canonical }) {
+    async acceptInvite({ tokenHash, nowEpoch, member, expectedMember, memberCap, canonical }) {
       // Transaction semantics: every condition is checked before
       // any write, so a cancel leaves the invite intact for the
       // core's retry. Canonical condition (board #803): the
@@ -143,6 +157,19 @@ function makeStore() {
       if (!matchesExpectation(members.get(key) || null, expectedMember)) {
         return false;
       }
+      // Atomic member cap (board #814): the counter row is
+      // incremented in the same transaction, conditioned on
+      // memberCount < cap, seeded from the core's member list
+      // on first use — concurrent accepts at 99 cannot both
+      // take the last seat.
+      let counterKey = null;
+      let counterValue = null;
+      if (memberCap) {
+        counterKey = memberCap.spaceId + '|' + memberCap.userId;
+        const counter = members.get(counterKey);
+        counterValue = counter ? counter.memberCount : memberCap.seed;
+        if (counterValue >= memberCap.max) return false;
+      }
       invites.delete(tokenHash);
       if (canonical.expectedTokenHash) {
         // Consumed tombstone retained (board #810).
@@ -157,6 +184,14 @@ function makeStore() {
         });
       }
       members.set(key, clone(member));
+      if (memberCap) {
+        members.set(counterKey, {
+          __typename: 'SpaceMemberCount',
+          spaceId: memberCap.spaceId,
+          userId: memberCap.userId,
+          memberCount: counterValue + 1,
+        });
+      }
       return true;
     },
     async getPresence(spaceId, userId) {
@@ -989,6 +1024,78 @@ async function main() {
     }
   });
 
+
+  await check('atomic member cap: concurrent accepts at 99 (board #814)', async () => {
+    const store = makeStore();
+    const service = makeService(store);
+    // 99 non-owner members, no counter row yet (pre-#814 space).
+    for (let i = 0; i < 99; i += 1) {
+      await store.putMember({
+        spaceId: 'space-1', userId: 'user-seed-' + i, role: 'viewer',
+        displayName: null, color: null, joinedAt: '2026-12-21T00:00:00Z',
+      });
+    }
+    const inviteA = await service.createSpaceInvite(OWNER, {
+      spaceId: 'space-1', email: 'a@example.com', role: 'viewer',
+    });
+    const inviteB = await service.createSpaceInvite(OWNER, {
+      spaceId: 'space-1', email: 'b@example.com', role: 'editor',
+    });
+    const callerA = { userId: 'user-a', email: 'a@example.com', emailVerified: true };
+    const callerB = { userId: 'user-b', email: 'b@example.com', emailVerified: true };
+    // Both pass the core's list read at 99; only one transaction
+    // may take the counter 99 -> 100.
+    const results = await Promise.allSettled([
+      service.acceptSpaceInvite(callerA, { token: inviteA.token }),
+      service.acceptSpaceInvite(callerB, { token: inviteB.token }),
+    ]);
+    const won = results.filter((r) => r.status === 'fulfilled');
+    const lost = results.filter((r) => r.status === 'rejected');
+    assert.strictEqual(won.length, 1, 'exactly one accept takes the last seat');
+    assert.strictEqual(lost.length, 1);
+    assert.match(lost[0].reason.message, /too many members/);
+    const loser = results[0].status === 'rejected'
+      ? { caller: callerA, token: inviteA.token }
+      : { caller: callerB, token: inviteB.token };
+    const nonOwner = [...store._members.values()].filter(
+      (r) => r.userId !== OWNER.userId &&
+        r.userId !== core.MEMBER_COUNT_USER_ID);
+    assert.strictEqual(nonOwner.length, 100, 'cap never exceeded');
+    const counter = () =>
+      store._members.get('space-1|' + core.MEMBER_COUNT_USER_ID);
+    assert.strictEqual(counter().memberCount, 100);
+    // Counter row is never listed as a member (owner + 100).
+    const listed = await service.listSpaceMembers(OWNER, { spaceId: 'space-1' });
+    assert.strictEqual(listed.length, 101);
+    assert.ok(!listed.some((m) => m.userId === core.MEMBER_COUNT_USER_ID));
+    // The loser's invite was not spent by the cancelled accept:
+    // after a removal frees a seat (counter decremented in the
+    // same transaction), the same token redeems.
+    await service.removeSpaceMember(OWNER, {
+      spaceId: 'space-1', userId: 'user-seed-0',
+    });
+    assert.strictEqual(counter().memberCount, 99);
+    const joined = await service.acceptSpaceInvite(loser.caller, {
+      token: loser.token,
+    });
+    assert.strictEqual(joined.userId, loser.caller.userId);
+    assert.strictEqual(counter().memberCount, 100);
+    // Existing-member re-accept at the cap takes no new seat.
+    const again = await service.createSpaceInvite(OWNER, {
+      spaceId: 'space-1', email: loser.caller.email, role: 'viewer',
+    });
+    await service.acceptSpaceInvite(loser.caller, { token: again.token });
+    assert.strictEqual(counter().memberCount, 100);
+    // The counter row itself is not updatable/removable.
+    await rejects(service.removeSpaceMember(OWNER, {
+      spaceId: 'space-1', userId: core.MEMBER_COUNT_USER_ID,
+    }), /no such member/);
+    await rejects(service.updateSpaceMember(OWNER, {
+      spaceId: 'space-1', userId: core.MEMBER_COUNT_USER_ID, role: 'viewer',
+    }), /no such member/);
+    assert.strictEqual(counter().memberCount, 100);
+  });
+
   await check('dispatch: real AppSync event.fieldName shape for every op (board #787)', async () => {
     const store = await seededStore();
     const service = makeService(store);
@@ -1101,6 +1208,16 @@ async function main() {
     assert.ok(handler.includes('tables.inviteCurrent'));
     assert.ok(handler.includes('currentTokenHash = :tokenHash'));
     assert.ok(handler.includes('heartbeatAt < :heartbeatAt'));
+    // Atomic member cap (board #814): accept transaction
+    // increments the counter row conditioned on memberCount <
+    // cap (seeded via if_not_exists); remove decrements it in
+    // the same transaction as the conditioned member delete.
+    assert.ok(handler.includes(
+      'memberCount = if_not_exists(memberCount, :seed) + :one'));
+    assert.ok(handler.includes(
+      'attribute_not_exists(memberCount) OR memberCount < :cap'));
+    assert.ok(handler.includes('SET memberCount = memberCount - :one'));
+    assert.ok(handler.includes('SpaceMemberCount'));
     assert.doesNotMatch(
       data,
       /\b(?:SpaceInvite|SpacePresence|SpaceMember)\s*:\s*a\s*\.model\s*\(/,
