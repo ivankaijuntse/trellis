@@ -22,10 +22,9 @@ What this defines:
   `backend.ts`, with **no GraphQL surface at all**; private spaces are
   reached only through the role-checked `appendOps` mutation and
   `opsSince` query (opsSince is read-only at IAM level too). No
-  API-key mode, and **no subscription**: a
-  spaceId-only filter would leak opIds/seqs to any signed-in user,
-  and membership cannot be checked in a subscription resolver, so
-  clients pull by cursor until a membership-checked design exists.
+  API-key mode. The P3 `onOp` subscription (below) is
+  membership-checked at subscribe time; cursor pull stays the
+  correctness path.
 - `functions/appendOps` — verifies owner/editor role, dedupes by
   `opId`, assigns monotonic per-space `seq`, writes counter + ops in
   one DynamoDB transaction; batch cap 50 ops / 256KB.
@@ -69,6 +68,47 @@ What this defines:
   deletes the public records (a mid-delete failure stays
   non-public and a retry completes it). `myGardens` lists the
   caller's gardens (with `spaceId`) for the publish UI.
+- `functions/collab` + `functions/shared/collab-core.mjs` — P3
+  collaboration (board #617 Phase 3, #793), unit-tested by
+  `tests/collab-backend.test.cjs`. `SpaceMember(spaceId, userId,
+  role owner|editor|viewer, displayName, color, joinedAt)` rows
+  are managed only by the owner (`listSpaceMembers`,
+  `updateSpaceMember`, `removeSpaceMember`; a member may edit
+  their own displayName/color and leave; the owner role can
+  neither be granted nor removed). Invites are email-bound,
+  expiring (7 days, TTL), single-use bearer tokens:
+  `createSpaceInvite` (owner only, editor/viewer only) returns
+  the 32-byte plaintext token exactly once for the owner to
+  share manually — no email/SMS service — and only its SHA-256
+  hash is stored (`SpaceInvite` keyed by `tokenHash`,
+  `space-index` GSI for owner list/revoke; re-inviting an
+  address rotates the token atomically via the canonical
+  `SpaceInviteCurrent(spaceId, email)` row written in the same
+  transaction as the new invite — board #803 — so a superseded
+  token is dead even if it was never visible through the
+  eventually consistent GSI). `acceptSpaceInvite` requires a
+  signed-in caller whose **verified** email claim matches the
+  invited address, never downgrades an existing editor, and
+  consumes the invite + canonical row + writes the member row
+  in one DynamoDB transaction conditioned on the canonical row
+  still pointing at the presented token. Caps: 100 members/space, 50 pending invites.
+  Presence (`SpacePresence`, spaceId+userId) is members-only,
+  heartbeat-throttled server-side to ≤1 write/2s per member,
+  30s TTL (read-time heartbeat filter too, TTL deletion lags),
+  never in the op log; `heartbeatPresence` returns the active
+  presence list. Viewers pull + subscribe + presence only:
+  `appendOps` already refuses them. `onOp(spaceId)` subscribes
+  to `appendOps` results (`AppendOpsResult` wake-up hint only,
+  no op content) through an AppSync JS pipeline resolver
+  (`data/on-op-space.js` + `data/on-op-member.js`): strongly
+  consistent Space-owner / SpaceMember lookups reject
+  non-members at subscribe time, then an enhanced subscription
+  filter scopes delivery to exactly that spaceId. Membership
+  is checked at subscribe time, so a removed member's live
+  subscription may still receive seq/opId hints until it
+  reconnects — `opsSince` refuses them the content. The
+  `SpaceMemberDS` data source over the member table is
+  read-only.
 - Snapshots/compaction are deferred **whole** (no storage bucket,
   no `SnapshotMeta` model): materializing a space server-side
   needs the model apply logic, deferred until after first deploy
@@ -211,3 +251,52 @@ SMS), so the free-tier avoid list still holds.
    private space still syncs normally; (g) re-publish after an
    edit updates the snapshot and `publishedSeq` and old search
    terms stop matching.
+
+## P3 collab redeploy + verify (board #793, owner/Codex)
+
+Code-only change: three new DynamoDB tables (`SpaceInvite` with
+`space-index` GSI + TTL, `SpaceInviteCurrent` canonical
+rotation row with TTL, `SpacePresence` with TTL), one Lambda
+(`collab`), nine custom operations, and the `onOp` subscription
+with its JS pipeline resolver + read-only `SpaceMemberDS` data
+source. No new AWS services (no SES/SMS/OpenSearch/cache/WAF),
+so the free-tier avoid list still holds; presence writes are
+throttled server-side to ≤1/2s per member while a space is open.
+
+1. Pre-deploy gate from the repo root: `npm ci`,
+   `npm run typecheck`, `npm run synth`, `npm run test:backend`,
+   `npm test` — all green before deploying. In the synth
+   template, confirm `ResolverSubscriptiononOp` is a PIPELINE
+   resolver whose functions use `SpaceTable` and `SpaceMemberDS`,
+   and that the unauthenticated-role policy still lists exactly
+   the four guest garden fields (no collab/onOp guest access).
+2. Redeploy the backend the same way P1/P2 shipped (skill agent
+   / `ampx pipeline-deploy` for the preview branch, us-east-2),
+   approve the new tables/Lambda/operations/subscription, then
+   place the regenerated `amplify_outputs.json` at
+   `public/amplify_outputs.json` in the uploaded tree and
+   redeploy the frontend (board #794).
+3. Verify with three accounts (owner, invitee, stranger), in
+   order: (a) owner `createSpaceInvite` for the invitee's email
+   as editor; the response token is shown once and
+   `listSpaceInvites` shows no token/hash; (b) stranger
+   `acceptSpaceInvite` with that token is refused (different
+   email) and does not consume it; invitee accepts signed in
+   with the invited verified email and appears in
+   `listSpaceMembers`; replaying the token fails; (c) invitee
+   (editor) `appendOps` + `opsSince` work, owner demotes them to
+   viewer via `updateSpaceMember`, `appendOps` now refuses while
+   `opsSince` still reads; (d) stranger `listSpaceMembers`,
+   `listPresence`, `heartbeatPresence`, `opsSince` and an `onOp`
+   subscription for the spaceId are all refused — the
+   subscription must error at subscribe time, not merely stay
+   silent; (e) owner + invitee subscribe `onOp`, owner appends
+   an op (mutation selection set must include `spaceId`), both
+   receive the `AppendOpsResult` hint and converge via
+   `opsSince` pull; a second space's appends deliver nothing to
+   this subscription; (f) both heartbeat presence: each sees the
+   other, a faster-than-2s heartbeat returns `throttled: true`,
+   and presence disappears ~30s after heartbeats stop; (g)
+   owner `removeSpaceMember` for the invitee: `opsSince`/
+   presence refuse immediately (a still-open subscription may
+   receive seq hints until reconnect — content stays refused).

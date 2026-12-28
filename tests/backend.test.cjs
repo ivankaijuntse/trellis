@@ -204,11 +204,16 @@ async function main() {
     }
   });
 
-  check('no subscription or snapshot surface leaks (board #650)', () => {
+  check('subscription is membership-checked, no snapshot surface (board #650/#793)', () => {
     const fs = require('node:fs');
     const path = require('node:path');
     const data = fs.readFileSync(path.join(__dirname, '..', 'amplify/data/resource.ts'), 'utf8');
-    assert.ok(!data.includes('a.subscription'), 'onOp subscription must stay removed');
+    // P3 (board #793) adds onOp only with the AppSync JS pipeline
+    // resolver that checks Space owner / SpaceMember at subscribe
+    // time; a bare spaceId-filtered subscription must never return.
+    assert.ok(data.includes('onOp: a'), 'onOp subscription present');
+    assert.ok(data.includes("entry: './on-op-space.js'"), 'owner-check handler wired');
+    assert.ok(data.includes("entry: './on-op-member.js'"), 'member-check handler wired');
     assert.ok(!data.includes('SnapshotMeta:'), 'snapshot surface deferred whole');
     assert.ok(!fs.existsSync(path.join(__dirname, '..', 'amplify/storage/resource.ts')));
     const backend = fs.readFileSync(path.join(__dirname, '..', 'amplify/backend.ts'), 'utf8');
@@ -381,10 +386,11 @@ async function main() {
     assert.ok(read('amplify/functions/opsSince/handler.ts').includes('ConsistentRead: true'));
     const data = read('amplify/data/resource.ts');
     // No schema-level grant: authenticated() appears only on the
-    // P1 ops, publish/unpublish/myGardens, and the 4 guest garden
-    // ops (board #720); the exact surface is pinned in
+    // P1 ops, publish/unpublish/myGardens, the 4 guest garden ops
+    // (board #720), and the 9 collab ops + onOp (board #793); the
+    // exact garden surface is pinned in
     // tests/gardens-backend.test.cjs.
-    assert.strictEqual((data.match(/allow\.authenticated\(\)/g) || []).length, 9);
+    assert.strictEqual((data.match(/allow\.authenticated\(\)/g) || []).length, 19);
     const handler = read('amplify/functions/appendOps/handler.ts');
     assert.ok(handler.includes('writeOpRows'), 'tx2 goes through writeOpRows');
     assert.ok(!handler.includes('op.actorId || userId'), 'no client actorId fallback');

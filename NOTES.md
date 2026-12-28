@@ -955,3 +955,68 @@ content edits ship as a PR here, then the publish step re-runs.
   licence wording, deploy/billing owner) and pre-submit cleanup
   (delete sandboxes, budget screenshot, final clean deploy from
   main, signed-out smoke). No AWS deploy.
+- 2026-12-28 (board #801, advisory #799 Finding 1 on PR #20):
+  collab member writes are now conditional on the row state
+  read (`memberExpectation` in `shared/collab-core.mjs`,
+  `memberCondition` in the collab handler): update puts require
+  `attribute_exists(spaceId)` + unchanged `updatedAt`
+  (`attribute_not_exists(spaceId)` only for owner-profile
+  creation), and the accept-invite transaction put is
+  conditioned the same way, so an in-flight profile update
+  cannot resurrect a removed member and an in-flight accept
+  cannot revert a concurrent demotion; both paths re-read and
+  retry on a failed condition (deleted row = `NOT_FOUND`,
+  spent invite = `INVITE_INVALID`). Invite-rotation comment
+  softened: rotation is best-effort because pending invites are
+  listed via the eventually consistent space-index GSI, so a
+  just-created token can briefly stay live beside its
+  replacement. Race regression check in
+  `tests/collab-backend.test.cjs` (delete/demote between read
+  and put, demote between read and accept, owner-profile
+  creation race) plus handler condition pins. No AWS deploy.
+- 2026-12-28 (board #803, Codex P1 on PR #20, expanded #801
+  scope): invite rotation is now atomic via a canonical
+  current-invite row. New internal table
+  `SpaceInviteCurrent(spaceId, email, currentTokenHash, …,
+  TTL expiresAtEpoch)`; `createSpaceInvite` writes the invite
+  row + canonical pointer in one DynamoDB transaction (GSI
+  enumeration of pending invites is cleanup/cap only, never
+  the safety mechanism), and `acceptSpaceInvite` re-reads the
+  canonical row strongly consistently per attempt and
+  conditions its transaction on the pointer still naming the
+  presented token (legacy invites with no canonical row
+  condition on it still being absent, so a mid-accept rotation
+  cancels and the retry reports `INVITE_INVALID`). Revoke and
+  owner-consume delete the canonical row only when it still
+  points at the revoked token. A rotated-away editor token is
+  therefore dead the moment a viewer replacement lands, even
+  if the old row was never visible through the eventually
+  consistent space-index GSI; concurrent creates linearize at
+  the canonical transaction, last writer redeemable only.
+  Presence heartbeat writes are now conditional on no fresher
+  heartbeat having landed (`heartbeatAt < :heartbeatAt`), stale
+  writes report throttled. Regression check in
+  `tests/collab-backend.test.cjs` (rotation before GSI
+  visibility, concurrent creates, rotation mid-accept, legacy
+  invite rotation, revoke clears canonical, presence race)
+  plus handler/backend wiring pins. Code only, no AWS deploy;
+  PR #20 re-review + fresh Codex review owed on #797.
+- 2026-12-28 (board #810, Codex P1x2 on PR #20 head 9928d0b):
+  canonical invite row is now retained as a consumed/revoked
+  tombstone on accept/revoke/owner-consume (status field,
+  TTL a full invite lifetime past the spend) instead of being
+  deleted, so a GSI-lagged superseded token can no longer read
+  as a pre-#803 legacy invite and redeem after its replacement
+  was accepted or revoked; re-inviting overwrites the tombstone.
+  Member rows carry a `revision` re-minted on every successful
+  write (update + accept) and the conditional put pins it
+  alongside `updatedAt` (legacy rows: `attribute_not_exists`
+  for both, first new write stamps a revision), so a
+  same-millisecond demotion fails a stale self-profile/accept
+  write instead of being reverted. Regression check in
+  `tests/collab-backend.test.cjs` (GSI-hidden rotate ->
+  accept/revoke replacement -> old token still invalid;
+  frozen-clock revision churn; same-ms demotion vs profile
+  put and vs accept) plus handler condition/tombstone pins.
+  Code only, no AWS deploy; PR #20 re-review + fresh Codex
+  review owed on #797.
