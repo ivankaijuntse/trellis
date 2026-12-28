@@ -444,3 +444,99 @@ this command is the check of record and PRs quote its output.
   checks in `tests/app.test.cjs` (8 checks; oversized
   title/body/space-name queue no op, at-limit and later valid
   edits still queue). The #700/#702/#704 fixes are unchanged.
+
+## Public gardens: snapshot + plant-a-copy (board #722)
+
+Support lane for P2 gardens, parallel to backend #720 and frontend
+#721. This lane owns `public/js/garden-import.js`,
+`public/js/garden-seeds.js` and `tests/garden-import.*`; it does not
+touch `amplify/**` or the gardens UI. Script order for the UI lane:
+model → garden-import → garden-seeds → gardens UI. Browser globals
+`TrellisGardenImport` / `TrellisGardenSeeds`; Node `module.exports`
+for tests, same UMD pattern as model/oplog.
+
+A public garden is a **snapshot**: a publishable copy of a space,
+never a view into private data. Publishing copies live notes/links
+out; planting copies a snapshot into a brand-new private space.
+
+```js
+snapshot = {
+  v: 1, kind: 'trellis-garden',
+  gardenId,              // stable public id; publish upserts by this
+  title, description, tags: [string],
+  author: { id /* string|null */, displayName },
+  attribution,           // line kept on every planted copy
+  publishedAt,           // ms epoch | null until published
+  rootId,                // noteId | null
+  theme,                 // 'light' | 'dark' | null
+  notes: { [noteId]: note },   // contract-v1 note shape
+  links: { [linkId]: link },   // contract-v1 link, canonical id
+}
+```
+
+Rules:
+
+- Tombstones are never published; only live notes/links copy out.
+- Unknown extra fields are ignored (forward compatibility in v1);
+  known fields with wrong types, non-canonical/dangling/self/cyclic
+  links, a dangling `rootId`, or anything over the caps makes the
+  whole snapshot invalid. Import refuses it whole — never a partial
+  space, never a repaired guess.
+- Caps (`TrellisGardenImport.LIMITS`, aligned with ops-core text
+  limits): 500 notes, 2000 links, 20 tags (50 chars each), title /
+  note title 1000 chars, description 2000, body / tieNote 100000,
+  attribution 500, author name 200, ids 200, and 500000 chars of
+  total text across the garden.
+- Planting remaps **every** id (space, notes, therefore link ids and
+  `rootId`) and refuses if fresh ids would collide with source ids
+  or each other. Structure (multi-parent branches, opposition),
+  positions, colours, pinned/collapsed and tie notes are preserved;
+  note timestamps reset to plant time; `autoTidy` starts off.
+- Attribution is durable: planting adds an "About this garden" note
+  branched from the root carrying the attribution line (derived from
+  title + author when the snapshot has none). It survives storage
+  normalize — which drops unknown space fields, so the transient
+  `space.attribution` set for immediate display is *not* contract.
+  Re-publishing a planted copy carries the attribution note along,
+  so the chain is kept. The planter can edit/delete it like any
+  note in their own copy.
+
+Import API for the gardens UI (#721):
+
+```js
+TrellisGardenImport.validateSnapshot(snapshot) // -> problem strings, [] = ok
+TrellisGardenImport.plantCopy(snapshot, { now?, name?, idFactory? })
+  // -> { ok: true, space, attribution, attributionNoteId,
+  //      source: { gardenId, title, authorDisplayName }, noteIdMap }
+  //  | { ok: false, reason, problems }   // no partial space
+  // UI then: store.putSpace(result.space), select it, surface
+  // result.attribution. On !ok show problems[0]; plant nothing.
+TrellisGardenImport.snapshotFromSpace(space, meta)
+  // publish side: meta { gardenId?, title?, description?, tags?,
+  // author: { id?, displayName }, attribution?, publishedAt? }
+  // -> { ok: true, snapshot } | { ok: false, reason, problems }
+TrellisGardenImport.snapshotSearchText(snapshot)
+  // lowercased haystack: title/description/tags/author + note
+  // titles/bodies + tie notes, for browse/search filtering.
+```
+
+Seed gardens at deploy (owner/Codex step, after #720 lands):
+`public/js/garden-seeds.js` holds three fresh original demo
+snapshots (urban trees, beginner stargazing, fermentation) with
+stable `seed-*` gardenIds and author `trellis-seeds`. Nothing
+publishes itself and this PR does not deploy. Once the backend
+publish/admin path exists, the owner (or Codex on the owner's
+instruction) submits each `TrellisGardenSeeds.SEED_GARDENS` snapshot
+unchanged; the backend upserts by `gardenId` and stamps
+`publishedAt`, so re-running the step updates the demos instead of
+duplicating them. Verify signed-out: browse/search finds all three,
+plant-a-copy works, and report/hide + admin restore behave. Seed
+content edits ship as a PR here, then the publish step re-runs.
+
+- 2026-12-28 (board #722): garden snapshot contract above;
+  `public/js/garden-import.js` (validate / snapshotFromSpace /
+  plantCopy / search text), `public/js/garden-seeds.js` (3 demo
+  gardens), `tests/garden-import.test.cjs` (10 checks: round-trip,
+  id remap, attribution, caps, malformed refusal, prototype ids,
+  seeds). No UI or backend wiring in this lane; seeds publish at
+  deploy per the step above.
