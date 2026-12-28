@@ -1124,3 +1124,61 @@ export function createGardenService({ store, getSpace, getHeadSeq, now, blocklis
     adminSetPublisherBan,
   };
 }
+
+/*
+ * Operation dispatch (board #787). The deployed AppSync custom
+ * resolver invokes the Lambda with the operation name at
+ * event.fieldName (plus event.arguments / event.identity); it
+ * does NOT nest it under event.info.fieldName — that shape is
+ * the AppSync JS resolver context, and reading only it made
+ * every gardens operation fail live with "unknown gardens
+ * operation" while local tests (which called the service
+ * directly) stayed green. Accept both shapes defensively, with
+ * the real top-level fieldName winning when both are present.
+ * appendOps/opsSince need no equivalent: each is a single
+ * typed operation reading event.arguments/identity only, which
+ * is why private sync passed live while gardens did not.
+ */
+export function gardensFieldName(event) {
+  if (event && typeof event.fieldName === 'string' && event.fieldName) {
+    return event.fieldName;
+  }
+  const info = event && event.info;
+  if (info && typeof info.fieldName === 'string' && info.fieldName) {
+    return info.fieldName;
+  }
+  return undefined;
+}
+
+export function dispatchGardenOperation(service, caller, event, parseSnapshot) {
+  const args = (event && event.arguments) || {};
+  switch (gardensFieldName(event)) {
+    case 'publishGarden':
+      return service.publishGarden(caller, {
+        ...args,
+        snapshot: parseSnapshot(args.snapshot),
+      });
+    case 'unpublishGarden':
+      return service.unpublishGarden(caller, args);
+    case 'browseGardens':
+      return service.browseGardens(args);
+    case 'searchGardens':
+      return service.searchGardens(args);
+    case 'getGarden':
+      return service.getGarden(caller, args);
+    case 'myGardens':
+      return service.myGardens(caller);
+    case 'reportGarden':
+      return service.reportGarden(caller, args);
+    case 'adminListGardens':
+      return service.adminListGardens(caller, args);
+    case 'adminHideGarden':
+      return service.adminHideGarden(caller, args);
+    case 'adminRestoreGarden':
+      return service.adminRestoreGarden(caller, args);
+    case 'adminSetPublisherBan':
+      return service.adminSetPublisherBan(caller, args);
+    default:
+      throw new Error('unknown gardens operation');
+  }
+}

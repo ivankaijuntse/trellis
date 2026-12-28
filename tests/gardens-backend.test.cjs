@@ -1435,6 +1435,84 @@ async function main() {
     assert.deepStrictEqual(await service.browseGardens({}), []);
   });
 
+  await check('dispatch: real AppSync event shape reaches every gardens operation (board #787)', async () => {
+    // Live failure at f43d3cb: the deployed AppSync custom
+    // resolver supplies event.fieldName, but the handler read
+    // event.info.fieldName, so every operation threw "unknown
+    // gardens operation". Pin the real shape for all 11 ops.
+    const ops = [
+      'publishGarden', 'unpublishGarden', 'browseGardens',
+      'searchGardens', 'getGarden', 'myGardens', 'reportGarden',
+      'adminListGardens', 'adminHideGarden', 'adminRestoreGarden',
+      'adminSetPublisherBan',
+    ];
+    const caller = { userId: 'sub-owner', emailVerified: true, groups: [], ip: '203.0.113.7' };
+    const calls = [];
+    const service = {};
+    for (const op of ops) {
+      service[op] = (...argv) => { calls.push([op, argv]); return op + '-result'; };
+    }
+    const parseSnapshot = (v) => JSON.parse(v);
+    for (const op of ops) {
+      const args = op === 'publishGarden'
+        ? { slug: 'g1', snapshot: '{"notes":[]}' }
+        : { slug: 'g1' };
+      const event = {
+        fieldName: op,
+        arguments: args,
+        identity: { sub: 'sub-owner', claims: {}, sourceIp: '203.0.113.7' },
+      };
+      assert.strictEqual(
+        core.dispatchGardenOperation(service, caller, event, parseSnapshot),
+        op + '-result', op + ' dispatched from event.fieldName'
+      );
+    }
+    assert.deepStrictEqual(calls.map((c) => c[0]), ops, 'every op reached exactly once');
+    const byOp = Object.fromEntries(calls);
+    assert.deepStrictEqual(byOp.publishGarden, [caller, { slug: 'g1', snapshot: { notes: [] } }],
+      'publish snapshot is parsed before the service');
+    assert.deepStrictEqual(byOp.browseGardens, [{ slug: 'g1' }], 'browse takes args only');
+    assert.deepStrictEqual(byOp.searchGardens, [{ slug: 'g1' }], 'search takes args only');
+    assert.deepStrictEqual(byOp.myGardens, [caller], 'myGardens takes caller only');
+    assert.deepStrictEqual(byOp.adminHideGarden, [caller, { slug: 'g1' }]);
+
+    // Legacy/defensive shape still works; top-level wins ties.
+    assert.strictEqual(core.gardensFieldName({ info: { fieldName: 'browseGardens' } }), 'browseGardens');
+    assert.strictEqual(
+      core.dispatchGardenOperation(service, caller,
+        { info: { fieldName: 'searchGardens' }, arguments: {} }, parseSnapshot),
+      'searchGardens-result', 'event.info.fieldName still accepted');
+    assert.strictEqual(
+      core.gardensFieldName({ fieldName: 'getGarden', info: { fieldName: 'browseGardens' } }),
+      'getGarden', 'real AppSync fieldName wins over nested info');
+
+    // Unknown / missing / malformed operation names still reject.
+    for (const event of [
+      { fieldName: 'deleteEverything', arguments: {} },
+      { info: { fieldName: 'deleteEverything' }, arguments: {} },
+      { arguments: {} },
+      { fieldName: 42, arguments: {} },
+      null,
+    ]) {
+      assert.throws(
+        () => core.dispatchGardenOperation(service, caller, event, parseSnapshot),
+        /unknown gardens operation/);
+    }
+
+    // Handler wiring + sync audit: gardens handler must route
+    // through the tested dispatch (never event.info directly),
+    // and appendOps/opsSince stay single-operation handlers with
+    // no fieldName dispatch — why sync passed live (board #787).
+    const read = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
+    const handler = read('amplify/functions/gardens/handler.ts');
+    assert.ok(handler.includes('dispatchGardenOperation(service, callerFromEvent(event), event, parseJsonArg)'),
+      'gardens handler uses the tested dispatch');
+    assert.ok(!handler.includes('event.info &&'), 'no direct event.info dispatch remains');
+    for (const rel of ['amplify/functions/appendOps/handler.ts', 'amplify/functions/opsSince/handler.ts']) {
+      assert.ok(!read(rel).includes('fieldName'), rel + ' has no fieldName dispatch to break');
+    }
+  });
+
   await check('schema pins: guest only on public garden ops, no API key, Admins group', () => {
     const read = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
     const data = read('amplify/data/resource.ts');

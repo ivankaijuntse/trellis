@@ -907,3 +907,22 @@ content edits ship as a PR here, then the publish step re-runs.
   fallback: app.js reads the `trellis.gardens.planting`
   localStorage key directly and still excludes the space from
   sync. No AWS deploy.
+- 2026-12-28 (board #787): gardens Lambda dispatch fixed for
+  the real AppSync event shape. The deployed custom resolver
+  supplies `event.fieldName` (with `event.arguments` /
+  `event.identity`), not `event.info.fieldName`; the handler
+  read only the nested form, so every gardens operation failed
+  live at f43d3cb with "unknown gardens operation" while local
+  service tests stayed green. Dispatch now lives in
+  `shared/gardens-core.mjs` (`gardensFieldName` /
+  `dispatchGardenOperation`, top-level wins, nested accepted
+  defensively, unknown still rejected) and the handler routes
+  through it. Audit: `appendOps`/`opsSince` are
+  single-operation typed handlers reading arguments/identity
+  only — no fieldName dispatch — which is why private sync
+  passed live. Regression check feeds the real AppSync shape
+  for all 11 gardens operations plus legacy/unknown shapes.
+  No authz change, no AWS deploy; owner/Codex redeploy and
+  live re-verify still owed (publish, signed-out
+  browse/search/open, report, admin hide/restore, guest
+  private-op 401, public-response privacy).

@@ -9,7 +9,7 @@ import {
 } from '@aws-sdk/lib-dynamodb';
 import type { Schema } from '../../data/resource';
 // @ts-expect-error plain-JS shared core, bundled by Amplify/esbuild
-import { createGardenService } from '../shared/gardens-core.mjs';
+import { createGardenService, dispatchGardenOperation } from '../shared/gardens-core.mjs';
 // @ts-expect-error plain-JS shared helpers, bundled by Amplify/esbuild
 import { doc, tables, parseJsonArg, getSpace, getHeadSeq } from '../shared/dynamo.mjs';
 
@@ -490,37 +490,11 @@ function callerFromEvent(event: any) {
 }
 
 export const handler = async (event: any) => {
-  const caller = callerFromEvent(event);
-  const args = event.arguments || {};
-  switch (event.info && event.info.fieldName) {
-    case 'publishGarden':
-      return service.publishGarden(caller, {
-        ...args,
-        snapshot: parseJsonArg(args.snapshot),
-      });
-    case 'unpublishGarden':
-      return service.unpublishGarden(caller, args);
-    case 'browseGardens':
-      return service.browseGardens(args);
-    case 'searchGardens':
-      return service.searchGardens(args);
-    case 'getGarden':
-      return service.getGarden(caller, args);
-    case 'myGardens':
-      return service.myGardens(caller);
-    case 'reportGarden':
-      return service.reportGarden(caller, args);
-    case 'adminListGardens':
-      return service.adminListGardens(caller, args);
-    case 'adminHideGarden':
-      return service.adminHideGarden(caller, args);
-    case 'adminRestoreGarden':
-      return service.adminRestoreGarden(caller, args);
-    case 'adminSetPublisherBan':
-      return service.adminSetPublisherBan(caller, args);
-    default:
-      throw new Error('unknown gardens operation');
-  }
+  // Dispatch lives in gardens-core (board #787): the deployed
+  // AppSync resolver supplies event.fieldName, not
+  // event.info.fieldName; both are accepted there and pinned by
+  // event-shape regression tests for every operation.
+  return dispatchGardenOperation(service, callerFromEvent(event), event, parseJsonArg);
 };
 
 // Schema-typed re-export so a renamed operation in data/resource.ts
