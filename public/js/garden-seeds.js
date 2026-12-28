@@ -53,7 +53,8 @@
         a = toId;
         b = fromId;
       }
-      var id = entry[0] + ':' + a + ':' + b;
+      // JSON-tuple canonical link id (board #774).
+      var id = JSON.stringify([entry[0], a, b]);
       links[id] = {
         id: id,
         kind: entry[0],

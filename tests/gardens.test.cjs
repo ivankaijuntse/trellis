@@ -118,7 +118,7 @@ async function main() {
     assert.strictEqual(snap.kind, 'trellis-garden');
     assert.strictEqual(snap.gardenId, 'snap-garden');
     assert.strictEqual(Object.keys(snap.notes).length, 2);
-    assert.ok(snap.links['opposition:n1:n2'], 'opposition canonicalized');
+    assert.ok(snap.links['["opposition","n1","n2"]'], 'opposition canonicalized');
     assert.strictEqual(snap.author.id, null);
     assert.ok(!JSON.stringify(snap).includes('space-1'));
     assert.ok(!JSON.stringify(snap).includes('tombstones'));
@@ -182,6 +182,46 @@ async function main() {
       'two notes + attribution note');
     assert.ok(planted.attribution.includes('Wren'));
     assert.ok(!planted.space.notes.n1, 'ids remapped');
+  });
+
+  await check('gardenToSnapshot keeps colliding colon-id edges (board #774)', () => {
+    // API-published garden whose note ids contain colons:
+    // a:b->c and a->b:c colon-join to the same key, so the old
+    // gardenToSnapshot silently dropped one edge on plant-a-copy.
+    const g = Gardens.normalizeGarden({
+      slug: 'colon-garden', title: 'Colon Garden', blurb: 'b', tags: ['x'],
+      displayName: 'Wren', status: 'published', rootId: 'a',
+      notes: [
+        { id: 'a:b', title: 'AB', body: '', x: 0, y: 0 },
+        { id: 'c', title: 'C', body: '', x: 9, y: 0 },
+        { id: 'a', title: 'A', body: '', x: 0, y: 9 },
+        { id: 'b:c', title: 'BC', body: '', x: 9, y: 9 },
+      ],
+      edges: [
+        { kind: 'branch', fromId: 'a:b', toId: 'c', tieNote: 'one' },
+        { kind: 'branch', fromId: 'a', toId: 'b:c', tieNote: 'two' },
+      ],
+    });
+    const snap = Gardens.gardenToSnapshot(g);
+    assert.strictEqual(Object.keys(snap.links).length, 2);
+    assert.deepStrictEqual(GardenImport.validateSnapshot(snap), []);
+    const planted = GardenImport.plantCopy(snap, {});
+    assert.strictEqual(planted.ok, true, JSON.stringify(planted.problems));
+    assert.deepStrictEqual(Model.validateSpace(planted.space), []);
+    // Both garden edges plus the attribution edge survive.
+    assert.strictEqual(Object.keys(planted.space.links).length, 3);
+    assert.deepStrictEqual(
+      Model.listLinks(planted.space).map((l) => l.tieNote).sort(),
+      ['attribution', 'one', 'two']);
+    // snapshotFromSpace re-keys the same pair distinctly too.
+    const form = Gardens.validatePublishForm({
+      slug: 'colon-garden', title: 'Colon Garden', displayName: 'Wren',
+      licenceAccepted: true,
+    }).form;
+    const republished = Gardens.snapshotFromSpace(planted.space, form);
+    assert.strictEqual(
+      Object.values(republished.links)
+        .filter((l) => l.tieNote === 'one' || l.tieNote === 'two').length, 2);
   });
 
   await check('planted copy queues outbox ops for its contents', async () => {

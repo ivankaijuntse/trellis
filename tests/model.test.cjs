@@ -51,7 +51,7 @@ check('opposition is undirected and coexists with a branch', () => {
   assert.equal(Model.addLink(space, 'branch', 'a', 'b').ok, true);
   const opp = Model.addLink(space, 'opposition', 'b', 'a', 'versus');
   assert.equal(opp.ok, true);
-  assert.equal(opp.link.id, 'opposition:a:b');
+  assert.equal(opp.link.id, '["opposition","a","b"]');
   assert.equal(opp.link.fromId, 'a');
   // Same pair from the other side is the same link, tieNote updates.
   const again = Model.addLink(space, 'opposition', 'a', 'b', 'still versus');
@@ -101,7 +101,8 @@ check('normalizeSpace drops dangling/self/duplicate/tombstoned data', () => {
   };
   const space = Model.normalizeSpace(raw);
   assert.deepEqual(Object.keys(space.notes).sort(), ['a', 'b']);
-  assert.deepEqual(Object.keys(space.links), ['branch:a:b']); // cycle loser dropped
+  // Legacy colon keys migrate to JSON-tuple ids; cycle loser dropped.
+  assert.deepEqual(Object.keys(space.links), ['["branch","a","b"]']);
   assert.equal(space.rootId, null);
   assert.deepEqual(Model.validateSpace(space), []);
   assert.deepEqual(Model.normalizeSpace(null).notes, {});
@@ -125,7 +126,7 @@ check('deleteNote re-parenting preserves a pre-existing link tieNote', () => {
   Model.addLink(space, 'branch', 'mid', 'kid');
   Model.deleteNote(space, 'mid');
   assert.deepEqual(Model.parentsOf(space, 'kid'), ['p']);
-  assert.equal(space.links['branch:p:kid'].tieNote, 'KEEP-ME');
+  assert.equal(space.links[Model.linkId('branch', 'p', 'kid')].tieNote, 'KEEP-ME');
 });
 
 check('prototype-colliding ids are ordinary ids', () => {
@@ -141,6 +142,28 @@ check('prototype-colliding ids are ordinary ids', () => {
   const roundTripped = Model.normalizeSpace(JSON.parse(JSON.stringify(space)));
   assert.deepEqual(Object.keys(roundTripped.notes).sort(), ['constructor', 'toString']);
   assert.deepEqual(Model.validateSpace(roundTripped), []);
+});
+
+check('colon note ids do not collide in link ids (board #774)', () => {
+  // a:b->c and a->b:c both colon-joined to 'branch:a:b:c'.
+  const space = spaceWithNotes(['a:b', 'c', 'a', 'b:c']);
+  assert.equal(Model.addLink(space, 'branch', 'a:b', 'c').ok, true);
+  assert.equal(Model.addLink(space, 'branch', 'a', 'b:c').ok, true);
+  assert.equal(Model.listLinks(space).length, 2);
+  assert.notEqual(
+    Model.linkId('branch', 'a:b', 'c'), Model.linkId('branch', 'a', 'b:c'));
+  assert.deepEqual(Model.validateSpace(space), []);
+  // A stored space in the legacy colon form migrates on normalize.
+  const legacy = JSON.parse(JSON.stringify(space));
+  legacy.links = {
+    'branch:a:b:c': {
+      id: 'branch:a:b:c', kind: 'branch', fromId: 'a:b', toId: 'c', tieNote: '',
+    },
+  };
+  const migrated = Model.normalizeSpace(legacy);
+  assert.deepEqual(
+    Object.keys(migrated.links), [Model.linkId('branch', 'a:b', 'c')]);
+  assert.deepEqual(Model.validateSpace(migrated), []);
 });
 
 console.log(`model.test.cjs: ${checks} checks passed`);

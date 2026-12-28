@@ -47,7 +47,7 @@ note = {
   pinned, collapsed, createdAt, updatedAt,
 }
 link = {
-  id,                 // 'branch:<fromId>:<toId>' or 'opposition:<a>:<b>'
+  id,                 // JSON tuple '["branch","<fromId>","<toId>"]' (board #774)
   kind,               // 'branch' (fromId=parent, toId=child) | 'opposition'
   fromId, toId,       // opposition endpoints stored in sorted order
   tieNote,            // free text describing the tie, '' when unset
@@ -872,3 +872,23 @@ content edits ship as a PR here, then the publish step re-runs.
   stub+live myList hidden inclusion/unpublish, and app-shell
   sync exclusion, in `tests/gardens.test.cjs` and
   `tests/app.test.cjs`. No AWS deploy.
+- 2026-12-28 (board #774, P2s from advisory #771 on PR #14):
+  frontend canonical link ids are now the JSON tuple
+  `["kind","fromId","toId"]` (`Model.linkId`), matching the
+  backend `edgeId` from board #751 — the colon-joined form
+  collided for colon note ids (`a:b->c` vs `a->b:c`), so
+  `gardenToSnapshot` silently dropped one edge when planting
+  an API-published garden. `snapshotFromSpace`, the
+  plant-a-copy fallback in gardens.js, and the seed gardens
+  mint the tuple form; stored spaces migrate on load
+  (`normalizeSpace` re-keys via `addLink`, never trusting the
+  stored key), and garden-import validation still accepts
+  the legacy colon form (`Model.legacyLinkId`) so older
+  snapshots plant, while the same edge in both forms is a
+  duplicate. Stale `kind:fromId:toId` comment at
+  `MAX_EDGE_KEY_BYTES` corrected. Regression checks: colliding
+  pair survives model add/normalize, gardenToSnapshot ->
+  plantCopy -> snapshotFromSpace, and legacy import, in
+  `tests/model.test.cjs`, `tests/gardens.test.cjs`, and
+  `tests/garden-import.test.cjs`. Contract change flagged
+  for muse-integrator (Tier B); no AWS deploy.

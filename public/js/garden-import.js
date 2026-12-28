@@ -284,7 +284,12 @@
       if (
         typeof link.fromId !== 'string' ||
         typeof link.toId !== 'string' ||
-        id !== Model.linkId(link.kind, link.fromId, link.toId)
+        // Canonical JSON-tuple id, or the pre-#774 colon form so
+        // snapshots exported before the change still plant; the
+        // scratch addLink below refuses a legacy+canonical pair
+        // naming the same edge as a duplicate.
+        (id !== Model.linkId(link.kind, link.fromId, link.toId) &&
+          id !== Model.legacyLinkId(link.kind, link.fromId, link.toId))
       ) {
         problems.push('link ' + id + ' is not canonical');
         return;

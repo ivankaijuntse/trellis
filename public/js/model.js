@@ -119,15 +119,31 @@
     };
   }
 
-  // Canonical link id. Opposition is undirected, so its endpoints are
-  // sorted: add/remove from either side names the same link.
+  // Canonical link id: the JSON tuple [kind, fromId, toId], the
+  // same form the gardens backend stores as edgeId (board #751).
+  // Note ids from the wire/imports may contain colons, so the old
+  // colon-joined form collided (a:b->c vs a->b:c both became
+  // 'branch:a:b:c') and silently dropped one link (board #774).
+  // Opposition is undirected, so its endpoints are sorted:
+  // add/remove from either side names the same link. Nothing
+  // parses a link id back apart; kind/fromId/toId are fields.
+  function sortedEndpoints(kind, fromId, toId) {
+    if (kind === 'opposition' && fromId > toId) return [toId, fromId];
+    return [fromId, toId];
+  }
+
   function linkId(kind, fromId, toId) {
-    if (kind === 'opposition' && fromId > toId) {
-      var tmp = fromId;
-      fromId = toId;
-      toId = tmp;
-    }
-    return kind + ':' + fromId + ':' + toId;
+    var ends = sortedEndpoints(kind, fromId, toId);
+    return JSON.stringify([kind, ends[0], ends[1]]);
+  }
+
+  // Pre-#774 canonical form. Only for accepting old snapshots on
+  // import (garden-import.js); stored spaces migrate through
+  // normalizeSpace, which re-keys links via addLink and never
+  // trusts the stored key. Never mint new ids in this form.
+  function legacyLinkId(kind, fromId, toId) {
+    var ends = sortedEndpoints(kind, fromId, toId);
+    return kind + ':' + ends[0] + ':' + ends[1];
   }
 
   function makeLink(kind, fromId, toId, tieNote) {
@@ -348,6 +364,7 @@
     createNote: createNote,
     createSpace: createSpace,
     linkId: linkId,
+    legacyLinkId: legacyLinkId,
     makeLink: makeLink,
     listNotes: listNotes,
     listLinks: listLinks,
