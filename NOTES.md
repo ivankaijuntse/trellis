@@ -444,3 +444,36 @@ this command is the check of record and PRs quote its output.
   checks in `tests/app.test.cjs` (8 checks; oversized
   title/body/space-name queue no op, at-limit and later valid
   edits still queue). The #700/#702/#704 fixes are unchanged.
+- 2026-12-28 (board #720, P2 gardens backend): `amplify/**`
+  gardens lane. Publish is a copy, never a view: client sends a
+  contract-v1 space snapshot to `publishGarden(spaceId, slug,
+  title, blurb, tags, displayName, snapshot)`; the gardens
+  Lambda checks Space ownership (sub), verified email, quotas
+  (10 gardens/account, 20 publishes/day), caps (500 notes,
+  2000 edges, 512KB snapshot, note body 20k) and the operator
+  blocklist (`GARDEN_BLOCKLIST` deploy env), whitelists
+  public-safe note/edge fields (no ownerId/spaceId/email/
+  tombstones/extras) into raw internal tables `PublicGarden`
+  (id = slug first-come, browse/owner GSIs), `PublicNote`,
+  `PublicEdge`, `SearchToken`, `Report`, `GardenQuota` — no
+  GraphQL model surface. Guest ops are exactly `browseGardens`
+  / `searchGardens` / `getGarden` / `reportGarden`
+  (identity-pool IAM, no API key); hidden gardens are excluded
+  server-side (`browseKey`, status filter in search/get) and
+  guest projections carry display name only. Search is token
+  postings (stopwords, field weights title 10/tag 8/noteTitle
+  5/blurb 3/displayName 2/noteBody 1, ≤3000 postings/garden,
+  ≤200/token, ≤50 results, all query tokens must match).
+  `getGarden` returns `{garden, notes[], edges[]}` JSON copies
+  for plant-a-copy; `myGardens` adds `spaceId` for the owner.
+  Reports dedupe by distinct reporter (account or hashed
+  IP+device token, 20/day) and auto-hide at 3; Admins-group
+  `adminListGardens`/`adminHideGarden`/`adminRestoreGarden`/
+  `adminSetPublisherBan` (restore clears reports, re-publish
+  never unhides, ban hides + blocks publish); unpublish
+  deletes public records only. Rules in
+  `amplify/functions/shared/gardens-core.mjs`, pinned by
+  `tests/gardens-backend.test.cjs`; deploy/verify handoff
+  (Admins group, blocklist env, takedown email, signed-out
+  checks) in `amplify/README.md`. Frontend lanes #721/#722
+  build against these operation names/shapes.

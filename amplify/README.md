@@ -9,7 +9,8 @@ board #617. Client transport interface: board #627 (`appendOps` /
 What this defines:
 
 - `auth/` — Cognito user pool, email sign-in + verification, no SMS,
-  no social providers, `Admins` group placeholder for P2 takedown.
+  no social providers, `Admins` group gating P2 garden moderation
+  (board #720).
 - `data/` — AppSync GraphQL + DynamoDB on-demand. `Space` is the
   only GraphQL model (owner-authorized via
   `allow.owner().identityClaim('sub')`; `Space.owner` holds the
@@ -21,7 +22,7 @@ What this defines:
   `backend.ts`, with **no GraphQL surface at all**; private spaces are
   reached only through the role-checked `appendOps` mutation and
   `opsSince` query (opsSince is read-only at IAM level too). No
-  guest access, no API-key mode, and **no subscription**: a
+  API-key mode, and **no subscription**: a
   spaceId-only filter would leak opIds/seqs to any signed-in user,
   and membership cannot be checked in a subscription resolver, so
   clients pull by cursor until a membership-checked design exists.
@@ -33,6 +34,37 @@ What this defines:
 - `functions/shared/ops-core.mjs` — pure rules (validation, dedupe,
   seq planning, roles, compaction thresholds), unit-tested by
   `tests/backend.test.cjs`.
+- `functions/gardens` + `functions/shared/gardens-core.mjs` — P2
+  public gardens (board #617 Phase 2, #720), unit-tested by
+  `tests/gardens-backend.test.cjs`. Publish is a **copy**: the
+  client sends a space snapshot to `publishGarden`, the Lambda
+  checks space ownership + verified email + quotas (10 gardens/
+  account, 20 publishes/day) + size caps (500 notes, 512KB
+  snapshot, 20k-char note bodies) + the operator blocklist
+  (`GARDEN_BLOCKLIST` env, comma-separated, set at deploy), then
+  whitelists public-safe fields into raw internal tables
+  `PublicGarden` (id = slug, first-come; `browse-index` on
+  `browseKey`+`updatedAt`, `owner-index`), `PublicNote`,
+  `PublicEdge`, `SearchToken` (token postings, no OpenSearch),
+  `Report`, and `GardenQuota` — no GraphQL model surface, like
+  the P1 internal tables. Guests reach only `browseGardens` /
+  `searchGardens` / `getGarden` / `reportGarden` via
+  identity-pool IAM (`allow.guest()`; the synthesized
+  unauthenticated-role policy lists exactly those four fields);
+  hidden gardens are excluded server-side and `ownerId`/
+  `spaceId`/email are stripped from every non-admin projection
+  (display name only). Search tokenizes title/tags/blurb/note
+  titles+bodies (stopwords, ≤3000 postings/garden, ≤200
+  postings/token, ≤50 results, all query tokens must match,
+  field-weighted ranking). Reports dedupe by distinct reporter
+  (account, or hashed IP+device token for guests; 20/day cap)
+  and auto-hide at 3 distinct reports; `adminListGardens` /
+  `adminHideGarden` / `adminRestoreGarden` /
+  `adminSetPublisherBan` need the `Admins` group (resolver
+  group check + Lambda re-check); restore clears report rows,
+  re-publish never unhides, and unpublish/takedown deletes the
+  public records only. `myGardens` lists the caller's gardens
+  (with `spaceId`) for the publish UI.
 - Snapshots/compaction are deferred **whole** (no storage bucket,
   no `SnapshotMeta` model): materializing a space server-side
   needs the model apply logic, deferred until after first deploy
@@ -134,3 +166,44 @@ What could bill: AppSync operations/realtime beyond free tier,
 DynamoDB on-demand reads/writes + storage, Lambda beyond free tier,
 Cognito beyond 10,000 MAU, Amplify hosting
 build minutes/transfer. The $5/$20 alerts above are the tripwire.
+
+## P2 gardens redeploy + verify (board #720, owner/Codex)
+
+Code-only change: six new DynamoDB tables, one Lambda, eleven
+custom operations. No new AWS services (no OpenSearch/cache/WAF/
+SMS), so the free-tier avoid list still holds.
+
+1. Pre-deploy gate from the repo root: `npm ci`,
+   `npm run typecheck`, `npm run synth`, `npm run test:backend`,
+   `npm test` — all green before deploying.
+2. Optionally set the publish blocklist for the deploy
+   environment: `GARDEN_BLOCKLIST=term1,term2` (comma-separated;
+   unset = no term filtering). It is read at synth/deploy time
+   into the gardens Lambda env; changing it means redeploying.
+3. Redeploy the backend the same way P1 shipped (skill agent /
+   `ampx pipeline-deploy` for the preview branch, us-east-2),
+   approve the new tables/Lambda/operations, then place the
+   regenerated `amplify_outputs.json` at `public/amplify_outputs.json`
+   in the uploaded tree and redeploy the frontend. The outputs
+   now also carry the identity pool id the signed-out garden
+   calls sign with — there is no API key to distribute.
+4. Add your own account to the Cognito `Admins` group (console:
+   user pool → Groups → Admins → add user), then sign out/in so
+   the ID token carries `cognito:groups`. Nobody else gets the
+   group; membership is never granted from the client.
+5. Set the takedown/report contact email the frontend shows on
+   garden pages/footer (frontend lane #721 owns the string;
+   confirm it is a monitored inbox before announcing gardens).
+6. Verify, in order: (a) signed-in verified account publishes a
+   garden; it appears in `myGardens` with `publishedSeq` set;
+   (b) signed-out browser browses/searches/opens it (guest
+   identity-pool signing) and sees display name only — no owner
+   email/sub/spaceId anywhere in the responses; (c) a second
+   account cannot publish over the same slug or unpublish it;
+   (d) three distinct reporters (e.g. signed-out + two accounts)
+   auto-hide it: browse/search/get return nothing signed-out;
+   (e) admin restore makes it visible again and the next report
+   counts from 1; (f) unpublish removes it everywhere while the
+   private space still syncs normally; (g) re-publish after an
+   edit updates the snapshot and `publishedSeq` and old search
+   terms stop matching.

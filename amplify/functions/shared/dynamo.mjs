@@ -19,6 +19,13 @@ export const tables = {
   op: process.env.OP_TABLE,
   dedupe: process.env.DEDUPE_TABLE,
   counter: process.env.COUNTER_TABLE,
+  // P2 gardens (board #720): public-copy tables, Lambda-only.
+  garden: process.env.GARDEN_TABLE,
+  gardenNote: process.env.GARDEN_NOTE_TABLE,
+  gardenEdge: process.env.GARDEN_EDGE_TABLE,
+  searchToken: process.env.SEARCH_TOKEN_TABLE,
+  report: process.env.REPORT_TABLE,
+  gardenQuota: process.env.GARDEN_QUOTA_TABLE,
 };
 
 export function callerId(event) {

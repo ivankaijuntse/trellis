@@ -5,6 +5,7 @@ import { auth } from './auth/resource';
 import { data } from './data/resource';
 import { appendOps } from './functions/appendOps/resource';
 import { opsSince } from './functions/opsSince/resource';
+import { gardens } from './functions/gardens/resource';
 
 /*
  * Trellis Gen 2 backend (board #628). One production environment
@@ -17,6 +18,7 @@ export const backend = defineBackend({
   data,
   appendOps,
   opsSince,
+  gardens,
 });
 
 // The handlers talk to DynamoDB directly (transactions and consistent
@@ -57,3 +59,64 @@ tables['Op'].grantReadWriteData(backend.appendOps.resources.lambda);
 tables['OpDedupe'].grantReadWriteData(backend.appendOps.resources.lambda);
 tables['SpaceCounter'].grantReadWriteData(backend.appendOps.resources.lambda);
 tables['SpaceCounter'].grantReadData(backend.opsSince.resources.lambda);
+
+// P2 gardens (board #720): public-copy tables, raw internal like
+// the P1 tables — no GraphQL model surface, so guests can only
+// reach them through the gardens Lambda's filtered projections.
+// PublicGarden id is the slug (first-come via the core's
+// ownership check on the existing row); browseKey is 'published'
+// only while status is published, so the browse index excludes
+// hidden gardens by construction.
+function gardenTable(
+  name: string,
+  partitionKey: string,
+  sortKey?: string,
+  indexes: { name: string; partitionKey: string; sortKey: string }[] = []
+) {
+  const table = new Table(dataStack, name, {
+    partitionKey: { name: partitionKey, type: AttributeType.STRING },
+    sortKey: sortKey ? { name: sortKey, type: AttributeType.STRING } : undefined,
+    billingMode: BillingMode.PAY_PER_REQUEST,
+    removalPolicy: RemovalPolicy.RETAIN,
+  });
+  for (const index of indexes) {
+    table.addGlobalSecondaryIndex({
+      indexName: index.name,
+      partitionKey: { name: index.partitionKey, type: AttributeType.STRING },
+      sortKey: { name: index.sortKey, type: AttributeType.STRING },
+    });
+  }
+  return table;
+}
+const gardenTables = {
+  PublicGarden: gardenTable('PublicGarden', 'id', undefined, [
+    { name: 'browse-index', partitionKey: 'browseKey', sortKey: 'updatedAt' },
+    { name: 'owner-index', partitionKey: 'ownerId', sortKey: 'updatedAt' },
+  ]),
+  PublicNote: gardenTable('PublicNote', 'gardenId', 'noteId'),
+  PublicEdge: gardenTable('PublicEdge', 'gardenId', 'edgeId'),
+  SearchToken: gardenTable('SearchToken', 'token', 'postingKey'),
+  Report: gardenTable('Report', 'gardenId', 'reporterKey', [
+    { name: 'reporter-index', partitionKey: 'reporterKey', sortKey: 'createdAt' },
+  ]),
+  GardenQuota: gardenTable('GardenQuota', 'ownerId', 'day'),
+};
+const gardensLambda = backend.gardens.resources.lambda;
+backend.gardens.addEnvironment('SPACE_TABLE', tables['Space'].tableName);
+backend.gardens.addEnvironment('COUNTER_TABLE', tables['SpaceCounter'].tableName);
+backend.gardens.addEnvironment('GARDEN_TABLE', gardenTables['PublicGarden'].tableName);
+backend.gardens.addEnvironment('GARDEN_NOTE_TABLE', gardenTables['PublicNote'].tableName);
+backend.gardens.addEnvironment('GARDEN_EDGE_TABLE', gardenTables['PublicEdge'].tableName);
+backend.gardens.addEnvironment('SEARCH_TOKEN_TABLE', gardenTables['SearchToken'].tableName);
+backend.gardens.addEnvironment('REPORT_TABLE', gardenTables['Report'].tableName);
+backend.gardens.addEnvironment('GARDEN_QUOTA_TABLE', gardenTables['GardenQuota'].tableName);
+// Operator blocklist (comma-separated terms), set at deploy time;
+// empty means no term filtering beyond quotas/caps/moderation.
+backend.gardens.addEnvironment('GARDEN_BLOCKLIST', process.env.GARDEN_BLOCKLIST || '');
+// Gardens reads the private Space row (ownership) and counter
+// (publishedSeq stamp) only; it never writes private tables.
+tables['Space'].grantReadData(gardensLambda);
+tables['SpaceCounter'].grantReadData(gardensLambda);
+for (const table of Object.values(gardenTables)) {
+  table.grantReadWriteData(gardensLambda);
+}

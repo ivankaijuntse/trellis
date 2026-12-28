@@ -1,0 +1,527 @@
+'use strict';
+/*
+ * P2 gardens backend tests (board #720). Exercises the pure
+ * service in amplify/functions/shared/gardens-core.mjs — the same
+ * code the gardens Lambda runs — against an in-memory store with
+ * the same interface as the DynamoDB adapter in
+ * amplify/functions/gardens/handler.ts. Guest-leak, publish/
+ * unpublish, search ranking, report auto-hide and quota rules
+ * are pinned here; live AppSync/IAM wiring is verified at owner
+ * redeploy (amplify/README.md).
+ */
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+
+let checks = 0;
+async function check(name, fn) {
+  await fn();
+  checks += 1;
+  console.log('ok -', name);
+}
+
+function makeStore() {
+  const gardens = new Map();
+  const notes = new Map();
+  const edges = new Map();
+  const tokens = new Map(); // token|postingKey -> posting
+  const reports = new Map(); // gardenId|reporterKey -> report
+  const quotas = new Map(); // ownerId|day -> count
+  const bans = new Set();
+  const clone = (v) => JSON.parse(JSON.stringify(v));
+  return {
+    _gardens: gardens,
+    _notes: notes,
+    _tokens: tokens,
+    _reports: reports,
+    async getGarden(id) {
+      return gardens.has(id) ? clone(gardens.get(id)) : null;
+    },
+    async createGarden(garden) {
+      if (gardens.has(garden.id)) return false;
+      gardens.set(garden.id, clone(garden));
+      return true;
+    },
+    async putGarden(garden) {
+      gardens.set(garden.id, clone(garden));
+    },
+    async deleteGarden(id) {
+      gardens.delete(id);
+    },
+    async listPublished(limit) {
+      return [...gardens.values()]
+        .filter((g) => g.browseKey === 'published')
+        .slice(0, limit)
+        .map(clone);
+    },
+    async listByOwner(ownerId) {
+      return [...gardens.values()].filter((g) => g.ownerId === ownerId).map(clone);
+    },
+    async listAllGardens(limit) {
+      return [...gardens.values()].slice(0, limit).map(clone);
+    },
+    async replaceNotes(gardenId, rows) {
+      notes.set(gardenId, clone(rows));
+    },
+    async listNotes(gardenId) {
+      return clone(notes.get(gardenId) || []);
+    },
+    async deleteNotes(gardenId) {
+      notes.delete(gardenId);
+    },
+    async replaceEdges(gardenId, rows) {
+      edges.set(gardenId, clone(rows));
+    },
+    async listEdges(gardenId) {
+      return clone(edges.get(gardenId) || []);
+    },
+    async deleteEdges(gardenId) {
+      edges.delete(gardenId);
+    },
+    async replaceTokens(gardenId, postings, oldPostings) {
+      const keep = new Set(postings.map((p) => p.token + '|' + p.postingKey));
+      for (const old of oldPostings || []) {
+        const key = old.token + '|' + old.postingKey;
+        if (!keep.has(key)) tokens.delete(key);
+      }
+      for (const p of postings) tokens.set(p.token + '|' + p.postingKey, clone(p));
+    },
+    async deleteTokens(postings) {
+      for (const p of postings || []) tokens.delete(p.token + '|' + p.postingKey);
+    },
+    async queryToken(token, limit) {
+      return [...tokens.values()].filter((p) => p.token === token).slice(0, limit).map(clone);
+    },
+    async addReport(report) {
+      const key = report.gardenId + '|' + report.reporterKey;
+      if (reports.has(key)) return false;
+      reports.set(key, clone(report));
+      return true;
+    },
+    async listReports(gardenId) {
+      return [...reports.values()].filter((r) => r.gardenId === gardenId).map(clone);
+    },
+    async deleteReports(gardenId) {
+      for (const key of [...reports.keys()]) {
+        if (key.startsWith(gardenId + '|')) reports.delete(key);
+      }
+    },
+    async countReportsByReporter(reporterKey, sinceIso) {
+      return [...reports.values()].filter(
+        (r) => r.reporterKey === reporterKey && r.createdAt >= sinceIso
+      ).length;
+    },
+    async incrementPublishQuota(ownerId, day, limit) {
+      const key = ownerId + '|' + day;
+      const count = quotas.get(key) || 0;
+      if (count >= limit) return false;
+      quotas.set(key, count + 1);
+      return true;
+    },
+    async isBanned(ownerId) {
+      return bans.has(ownerId);
+    },
+    async setBanned(ownerId, banned) {
+      if (banned) bans.add(ownerId);
+      else bans.delete(ownerId);
+    },
+  };
+}
+
+const OWNER = { userId: 'sub-owner', emailVerified: true, groups: [] };
+const OTHER = { userId: 'sub-other', emailVerified: true, groups: [] };
+const ADMIN = { userId: 'sub-admin', emailVerified: true, groups: ['Admins'] };
+const GUEST = { userId: null, emailVerified: false, groups: [], ip: '203.0.113.7' };
+
+function snapshot(overrides) {
+  return Object.assign(
+    {
+      v: 1,
+      id: 'space-1',
+      name: 'Private name',
+      rootId: 'note-1',
+      ownerEmail: 'owner@example.com',
+      notes: {
+        'note-1': {
+          id: 'note-1', title: 'Fermentation basics', body: 'Salt and time.',
+          x: 1, y: 2, color: 'leaf', pinned: true, collapsed: false,
+          createdAt: 1, updatedAt: 2, secretField: 'do-not-publish',
+        },
+        'note-2': {
+          id: 'note-2', title: 'Brine ratios', body: 'Two percent salt by weight.',
+          x: 3, y: 4, color: 'bogus', pinned: false, collapsed: false,
+        },
+      },
+      links: {
+        'branch:note-1:note-2': {
+          id: 'branch:note-1:note-2', kind: 'branch',
+          fromId: 'note-1', toId: 'note-2', tieNote: 'needs brine',
+        },
+      },
+      tombstones: { 'note-9': { deletedAt: 1, opId: 'op-1' } },
+    },
+    overrides || {}
+  );
+}
+
+function publishArgs(overrides) {
+  return Object.assign(
+    {
+      spaceId: 'space-1',
+      slug: 'fermentation-garden',
+      title: 'Fermentation Garden',
+      blurb: 'Notes on kraut and brine',
+      tags: ['Food', 'fermentation'],
+      displayName: 'Kai',
+      snapshot: snapshot(),
+    },
+    overrides || {}
+  );
+}
+
+async function main() {
+  const core = await import('../amplify/functions/shared/gardens-core.mjs');
+
+  function makeService(extra) {
+    const store = makeStore();
+    const spaces = {
+      'space-1': { id: 'space-1', owner: 'sub-owner' },
+      'space-2': { id: 'space-2', owner: 'sub-other' },
+    };
+    let headSeq = 42;
+    const service = core.createGardenService(
+      Object.assign(
+        {
+          store,
+          getSpace: async (id) => spaces[id] || null,
+          getHeadSeq: async () => headSeq,
+          now: () => new Date('2026-12-28T12:00:00.000Z'),
+          blocklist: ['blockedterm'],
+        },
+        extra || {}
+      )
+    );
+    return { store, service, setHeadSeq: (v) => { headSeq = v; } };
+  }
+
+  await check('publish copies a whitelisted snapshot; guest projection leaks nothing private', async () => {
+    const { service } = makeService();
+    const garden = await service.publishGarden(OWNER, publishArgs());
+    assert.strictEqual(garden.slug, 'fermentation-garden');
+    assert.strictEqual(garden.status, 'published');
+    assert.strictEqual(garden.publishedSeq, 42);
+    assert.strictEqual(garden.noteCount, 2);
+    assert.deepStrictEqual(garden.tags, ['food', 'fermentation']);
+    for (const field of ['ownerId', 'spaceId', 'ownerEmail', 'browseKey', 'tokenPostingsJson']) {
+      assert.ok(!(field in garden), field + ' must not be guest-readable');
+    }
+    const page = await service.getGarden(GUEST, { slug: 'fermentation-garden' });
+    assert.strictEqual(page.notes.length, 2);
+    assert.strictEqual(page.edges.length, 1);
+    const note = page.notes.find((n) => n.id === 'note-1');
+    assert.ok(!('secretField' in note) && !('createdAt' in note), 'note extras stripped');
+    assert.strictEqual(page.notes.find((n) => n.id === 'note-2').color, null);
+    const browse = await service.browseGardens({});
+    assert.strictEqual(browse.length, 1);
+    assert.ok(!JSON.stringify(browse).includes('sub-owner'));
+    assert.ok(!JSON.stringify(page).includes('owner@example.com'));
+  });
+
+  await check('publish authz: guest, unverified, non-owner, banned, slug rules', async () => {
+    const { service, store } = makeService();
+    await assert.rejects(service.publishGarden(GUEST, publishArgs()), /sign-in required/);
+    await assert.rejects(
+      service.publishGarden({ ...OWNER, emailVerified: false }, publishArgs()),
+      /verified email/
+    );
+    await assert.rejects(service.publishGarden(OTHER, publishArgs()), /does not own/);
+    await assert.rejects(
+      service.publishGarden(OWNER, publishArgs({ slug: 'Bad Slug' })),
+      /slug must be/
+    );
+    await assert.rejects(
+      service.publishGarden(OWNER, publishArgs({ slug: 'admin' })),
+      /reserved/
+    );
+    await assert.rejects(
+      service.publishGarden(OWNER, publishArgs({ displayName: 'kai@example.com' })),
+      /displayName/
+    );
+    await service.publishGarden(OWNER, publishArgs());
+    // Slug is first-come: another owner cannot take or overwrite it.
+    await assert.rejects(
+      service.publishGarden(OTHER, publishArgs({ spaceId: 'space-2' })),
+      /SLUG_TAKEN|already in use/
+    );
+    await store.setBanned('sub-owner', true);
+    await assert.rejects(service.publishGarden(OWNER, publishArgs()), /may not publish/);
+  });
+
+  await check('publish caps and blocklist refuse the whole snapshot', async () => {
+    const { service } = makeService();
+    const bigBody = snapshot();
+    bigBody.notes['note-1'].body = 'x'.repeat(core.MAX_NOTE_BODY + 1);
+    await assert.rejects(
+      service.publishGarden(OWNER, publishArgs({ snapshot: bigBody })),
+      /note body exceeds/
+    );
+    const many = { notes: {}, links: {} };
+    for (let i = 0; i <= core.MAX_GARDEN_NOTES; i += 1) {
+      many.notes['n' + i] = { id: 'n' + i, title: 't', body: '' };
+    }
+    await assert.rejects(
+      service.publishGarden(OWNER, publishArgs({ snapshot: many })),
+      /at most 500 notes/
+    );
+    const blocked = snapshot();
+    blocked.notes['note-1'].body = 'this has BlockedTerm inside';
+    await assert.rejects(
+      service.publishGarden(OWNER, publishArgs({ snapshot: blocked })),
+      /blocked term/
+    );
+    const dangling = snapshot({
+      links: [{ kind: 'branch', fromId: 'note-1', toId: 'note-404', tieNote: '' }],
+    });
+    await assert.rejects(
+      service.publishGarden(OWNER, publishArgs({ snapshot: dangling })),
+      /endpoints/
+    );
+    await assert.rejects(
+      service.publishGarden(OWNER, publishArgs({ tags: ['ok', 'not a tag'] })),
+      /not a valid tag/
+    );
+  });
+
+  await check('quotas: gardens per account and publishes per day', async () => {
+    const { service } = makeService({
+      quotas: { gardensPerAccount: 1, publishesPerDay: 2 },
+    });
+    await service.publishGarden(OWNER, publishArgs());
+    await assert.rejects(
+      service.publishGarden(OWNER, publishArgs({ slug: 'second-garden' })),
+      /at most 1 published gardens/
+    );
+    await service.publishGarden(OWNER, publishArgs()); // re-publish: day count 2
+    await assert.rejects(service.publishGarden(OWNER, publishArgs()), /publish limit/);
+  });
+
+  await check('slug claim is conditional; quota refusal frees the claim', async () => {
+    const { service, store } = makeService({ quotas: { publishesPerDay: 0 } });
+    await assert.rejects(service.publishGarden(OWNER, publishArgs()), /publish limit/);
+    assert.strictEqual(store._gardens.size, 0, 'failed publish leaves no slug claim');
+    const { service: service2, store: store2 } = makeService();
+    await service2.publishGarden(OWNER, publishArgs());
+    assert.strictEqual(
+      await store2.createGarden({ id: 'fermentation-garden' }),
+      false,
+      'second conditional claim loses the race'
+    );
+  });
+
+  await check('re-publish updates snapshot + publishedSeq and replaces search tokens', async () => {
+    const { service, setHeadSeq } = makeService();
+    await service.publishGarden(OWNER, publishArgs());
+    assert.strictEqual((await service.searchGardens({ q: 'kraut' })).length, 1);
+    setHeadSeq(57);
+    const updated = snapshot();
+    updated.notes['note-1'].title = 'Pickling basics';
+    await service.publishGarden(
+      OWNER,
+      publishArgs({ title: 'Pickling Garden', blurb: 'Vinegar notes', snapshot: updated })
+    );
+    const page = await service.getGarden(GUEST, { slug: 'fermentation-garden' });
+    assert.strictEqual(page.garden.publishedSeq, 57);
+    assert.strictEqual(page.garden.title, 'Pickling Garden');
+    assert.strictEqual((await service.searchGardens({ q: 'kraut' })).length, 0, 'old tokens gone');
+    assert.strictEqual((await service.searchGardens({ q: 'vinegar' })).length, 1);
+  });
+
+  await check('unpublish deletes public records only; slug frees up', async () => {
+    const { service, store } = makeService();
+    await service.publishGarden(OWNER, publishArgs());
+    await assert.rejects(
+      service.unpublishGarden(OTHER, { slug: 'fermentation-garden' }),
+      /only the owner/
+    );
+    const result = await service.unpublishGarden(OWNER, { slug: 'fermentation-garden' });
+    assert.strictEqual(result.deleted, true);
+    assert.strictEqual(store._gardens.size, 0);
+    assert.strictEqual(store._notes.size, 0);
+    assert.strictEqual(store._tokens.size, 0);
+    await assert.rejects(
+      service.getGarden(GUEST, { slug: 'fermentation-garden' }),
+      /no such garden/
+    );
+    // Another owner may now claim the freed slug with their space.
+    const garden = await service.publishGarden(
+      OTHER,
+      publishArgs({ spaceId: 'space-2', displayName: 'Rin' })
+    );
+    assert.strictEqual(garden.displayName, 'Rin');
+  });
+
+  await check('search ranks title over body, intersects tokens, drops stopwords', async () => {
+    const { service } = makeService();
+    await service.publishGarden(OWNER, publishArgs());
+    await service.publishGarden(
+      OTHER,
+      publishArgs({
+        spaceId: 'space-2',
+        slug: 'quiet-corner',
+        title: 'Quiet Corner',
+        blurb: 'Slow mornings',
+        tags: ['calm'],
+        displayName: 'Rin',
+        snapshot: snapshot({
+          notes: {
+            'note-1': { id: 'note-1', title: 'Tea', body: 'fermentation mentioned once' },
+          },
+          links: {},
+          rootId: 'note-1',
+        }),
+      })
+    );
+    const results = await service.searchGardens({ q: 'the fermentation' });
+    assert.strictEqual(results.length, 2);
+    assert.strictEqual(results[0].garden.slug, 'fermentation-garden', 'title match ranks first');
+    assert.ok(results[0].score > results[1].score);
+    assert.ok(results[0].matchedNoteIds.includes('note-1'));
+    // Intersection: both tokens must match.
+    assert.strictEqual((await service.searchGardens({ q: 'fermentation vinegar' })).length, 0);
+    assert.deepStrictEqual(await service.searchGardens({ q: 'the and of' }), []);
+    assert.strictEqual((await service.browseGardens({ tag: 'calm' })).length, 1);
+    assert.strictEqual((await service.browseGardens({ tag: 'food' })).length, 1);
+  });
+
+  await check('report auto-hide at 3 distinct reporters; admin restore clears', async () => {
+    const { service } = makeService();
+    await service.publishGarden(OWNER, publishArgs());
+    const slug = 'fermentation-garden';
+    let result = await service.reportGarden(GUEST, {
+      slug, reason: 'spam', reporterToken: 'device-token-1',
+    });
+    assert.strictEqual(result.reportCount, 1);
+    // Same guest device reporting again is not a distinct reporter.
+    result = await service.reportGarden(GUEST, {
+      slug, reason: 'spam', reporterToken: 'device-token-1',
+    });
+    assert.strictEqual(result.reportCount, 1);
+    assert.strictEqual(result.autoHidden, false);
+    result = await service.reportGarden(
+      { ...GUEST, ip: '203.0.113.8' },
+      { slug, reason: 'abuse', reporterToken: 'device-token-2' }
+    );
+    assert.strictEqual(result.reportCount, 2);
+    result = await service.reportGarden(OTHER, { slug, reason: 'other' });
+    assert.strictEqual(result.reportCount, 3);
+    assert.strictEqual(result.autoHidden, true);
+    assert.strictEqual(result.status, 'hidden-auto');
+    // Hidden gardens vanish from every guest path.
+    assert.strictEqual((await service.browseGardens({})).length, 0);
+    assert.strictEqual((await service.searchGardens({ q: 'fermentation' })).length, 0);
+    await assert.rejects(service.getGarden(GUEST, { slug }), /no such garden/);
+    // Owner and admin can still see it, with its status.
+    assert.strictEqual((await service.getGarden(OWNER, { slug })).garden.status, 'hidden-auto');
+    // Re-publishing does not unhide.
+    const republished = await service.publishGarden(OWNER, publishArgs());
+    assert.strictEqual(republished.status, 'hidden-auto');
+    // Non-admin cannot restore; admin restore clears reports.
+    await assert.rejects(service.adminRestoreGarden(OWNER, { slug }), /admin group/);
+    const restored = await service.adminRestoreGarden(ADMIN, { slug });
+    assert.strictEqual(restored.status, 'published');
+    assert.strictEqual(restored.reportCount, 0);
+    assert.strictEqual((await service.browseGardens({})).length, 1);
+    result = await service.reportGarden(GUEST, {
+      slug, reason: 'spam', reporterToken: 'device-token-1',
+    });
+    assert.strictEqual(result.reportCount, 1, 'restore cleared prior reports');
+  });
+
+  await check('admin hide/list/ban; myGardens is owner-scoped', async () => {
+    const { service } = makeService();
+    await service.publishGarden(OWNER, publishArgs());
+    assert.strictEqual((await service.myGardens(OWNER)).length, 1);
+    assert.strictEqual((await service.myGardens(OWNER))[0].spaceId, 'space-1');
+    assert.strictEqual((await service.myGardens(OTHER)).length, 0);
+    await assert.rejects(service.myGardens(GUEST), /sign-in required/);
+    await assert.rejects(service.adminListGardens(OWNER, {}), /admin group/);
+    const listed = await service.adminListGardens(ADMIN, {});
+    assert.strictEqual(listed.length, 1);
+    assert.strictEqual(listed[0].ownerId, 'sub-owner', 'admin view carries ownerId');
+    const hidden = await service.adminHideGarden(ADMIN, { slug: 'fermentation-garden' });
+    assert.strictEqual(hidden.status, 'hidden-admin');
+    assert.strictEqual((await service.browseGardens({})).length, 0);
+    await service.adminRestoreGarden(ADMIN, { slug: 'fermentation-garden' });
+    const banned = await service.adminSetPublisherBan(ADMIN, {
+      slug: 'fermentation-garden', banned: true,
+    });
+    assert.strictEqual(banned.status, 'hidden-admin', 'ban hides the garden');
+    await assert.rejects(service.publishGarden(OWNER, publishArgs()), /may not publish/);
+  });
+
+  await check('report validation and daily rate limit', async () => {
+    const { service } = makeService({ quotas: { reportsPerDay: 1 } });
+    await service.publishGarden(OWNER, publishArgs());
+    await service.publishGarden(
+      OTHER,
+      publishArgs({ spaceId: 'space-2', slug: 'quiet-corner', displayName: 'Rin' })
+    );
+    await assert.rejects(
+      service.reportGarden(GUEST, { slug: 'fermentation-garden', reason: 'spam' }),
+      /reporterToken is required/
+    );
+    await assert.rejects(
+      service.reportGarden(GUEST, {
+        slug: 'fermentation-garden', reason: 'rude', reporterToken: 'device-token-1',
+      }),
+      /reason must be/
+    );
+    await service.reportGarden(GUEST, {
+      slug: 'fermentation-garden', reason: 'spam', reporterToken: 'device-token-1',
+    });
+    await assert.rejects(
+      service.reportGarden(GUEST, {
+        slug: 'quiet-corner', reason: 'spam', reporterToken: 'device-token-1',
+      }),
+      /report limit/
+    );
+  });
+
+  await check('tokenize/postings caps and weights', () => {
+    assert.deepStrictEqual(core.tokenize('The Quick, quick BROWN!'), ['quick', 'brown']);
+    const garden = {
+      id: 'g1', title: 'Alpha', blurb: '', displayName: 'Kai', tags: ['beta'],
+    };
+    const postings = core.buildPostings(garden, [
+      { id: 'n1', title: 'Gamma', body: 'delta delta epsilon' },
+    ]);
+    const byToken = Object.fromEntries(postings.map((p) => [p.token, p.weight]));
+    assert.deepStrictEqual(byToken, { alpha: 10, beta: 8, kai: 2, gamma: 5, delta: 1, epsilon: 1 });
+    assert.ok(postings.length <= core.MAX_POSTINGS_PER_GARDEN);
+  });
+
+  await check('schema pins: guest only on public garden ops, no API key, Admins group', () => {
+    const read = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
+    const data = read('amplify/data/resource.ts');
+    assert.ok(!data.includes('allow.publicApiKey('), 'no API-key mode');
+    assert.strictEqual((data.match(/allow\.guest\(\)/g) || []).length, 4);
+    assert.strictEqual((data.match(/allow\.groups\(\['Admins'\]\)/g) || []).length, 4);
+    // appendOps/opsSince + publish/unpublish/myGardens + 4 guest ops.
+    assert.strictEqual((data.match(/allow\.authenticated\(\)/g) || []).length, 9);
+    assert.strictEqual((data.match(/allow\.owner\(\)\.identityClaim\('sub'\)/g) || []).length, 1);
+    const backend = read('amplify/backend.ts');
+    for (const table of ['PublicGarden', 'PublicNote', 'PublicEdge', 'SearchToken', 'Report', 'GardenQuota']) {
+      assert.ok(backend.includes("gardenTable('" + table + "'"), table + ' raw internal table');
+    }
+    const handler = read('amplify/functions/gardens/handler.ts');
+    assert.ok(handler.includes('createGardenService'), 'handler runs the tested core');
+    assert.ok(!handler.includes('publicApiKey'));
+  });
+
+  console.log('\ngardens-backend: ' + checks + ' checks passed');
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
