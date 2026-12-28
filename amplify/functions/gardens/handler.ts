@@ -310,7 +310,10 @@ const store = {
     return queryAll(
       {
         TableName: tables.searchToken,
-        KeyConditionExpression: 'token = :token',
+        // TOKEN is a DynamoDB reserved word: alias it or every
+        // production searchGardens query ValidationExceptions.
+        KeyConditionExpression: '#token = :token',
+        ExpressionAttributeNames: { '#token': 'token' },
         ExpressionAttributeValues: { ':token': token },
       },
       limit

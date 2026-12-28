@@ -835,6 +835,22 @@ export function createGardenService({ store, getSpace, getHeadSeq, now, blocklis
       // published would re-expose that incomplete copy.
       throw codedError('CONFLICT', 'only a hidden garden can be restored');
     }
+    if (
+      status === 'hidden-admin' &&
+      garden.status !== 'published' &&
+      garden.status !== 'hidden-auto' &&
+      garden.status !== 'hidden-admin'
+    ) {
+      // Hide is only for a settled garden. Converting a
+      // transitional 'publishing'/'unpublishing' row (partially
+      // written/deleted snapshot) to 'hidden-admin' would make
+      // it restorable, defeating the restore guard above and
+      // re-publishing that incomplete copy.
+      throw codedError(
+        'CONFLICT',
+        'only a published or hidden garden can be hidden'
+      );
+    }
     // Field-only transition conditioned on the status just
     // read: a republish landing between the read above and this
     // write keeps its new manifest/title (its status is

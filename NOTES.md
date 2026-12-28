@@ -678,3 +678,21 @@ content edits ship as a PR here, then the publish step re-runs.
   publishing/unpublishing/published incl. a mid-restore flip,
   and a moderation match beyond 200 rows, in
   `tests/gardens-backend.test.cjs` (27 checks).
+- 2026-12-28 (board #759, Codex P1+P2 + advisory #758 P2 on
+  PR #12): token reserved-word alias + admin hide transitional
+  guard. The DynamoDB `queryToken` key condition now aliases
+  the reserved word (`#token = :token`,
+  `ExpressionAttributeNames: { '#token': 'token' }`); unaliased
+  `token = :token` would ValidationException every production
+  `searchGardens` call, and the in-memory tests bypass DynamoDB
+  expression parsing, so the handler expression is string-pinned
+  in the schema-pins check. `adminHideGarden` only hides a
+  settled `published`/`hidden-auto`/`hidden-admin` row: hiding
+  a transitional `publishing`/`unpublishing` row is refused
+  with `CONFLICT` instead of converting its partially
+  written/deleted snapshot to restorable `hidden-admin`, which
+  would have defeated the #757 restore guard. Regression check
+  pins failed unpublish -> hide rejected -> restore still
+  rejected (owner retry then completes), `publishing` hide
+  rejected, and settled states still hiding, in
+  `tests/gardens-backend.test.cjs` (28 checks).

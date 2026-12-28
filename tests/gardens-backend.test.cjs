@@ -1014,6 +1014,64 @@ async function main() {
     assert.strictEqual(restored.status, 'published');
   });
 
+  await check('admin hide rejects transitional rows; failed unpublish stays unrestorable', async () => {
+    const { service, store } = makeService();
+    await service.publishGarden(OWNER, publishArgs());
+    const slug = 'fermentation-garden';
+    // Failed unpublish leaves a transitional row holding a
+    // partially deleted snapshot.
+    const deleteNotes = store.deleteNotes.bind(store);
+    let failOnce = true;
+    store.deleteNotes = async (gardenId) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('simulated mid-unpublish failure');
+      }
+      return deleteNotes(gardenId);
+    };
+    await assert.rejects(
+      service.unpublishGarden(OWNER, { slug }),
+      /simulated mid-unpublish failure/
+    );
+    assert.strictEqual(store._gardens.get(slug).status, 'unpublishing');
+    // Hiding it must not convert it to restorable 'hidden-admin'.
+    await assert.rejects(
+      service.adminHideGarden(ADMIN, { slug }),
+      /only a published or hidden/
+    );
+    assert.strictEqual(store._gardens.get(slug).status, 'unpublishing');
+    await assert.rejects(
+      service.adminRestoreGarden(ADMIN, { slug }),
+      /only a hidden/,
+      'restore still rejected after the refused hide'
+    );
+    assert.deepStrictEqual(await service.browseGardens({}), []);
+    // The owner's unpublish retry still completes cleanly.
+    const result = await service.unpublishGarden(OWNER, { slug });
+    assert.strictEqual(result.deleted, true);
+    // 'publishing' is likewise refused; settled states still hide.
+    const { service: service2, store: store2 } = makeService();
+    await service2.publishGarden(OWNER, publishArgs());
+    const row = store2._gardens.get(slug);
+    row.status = 'publishing';
+    row.browseKey = 'hidden';
+    await assert.rejects(
+      service2.adminHideGarden(ADMIN, { slug }),
+      /only a published or hidden/
+    );
+    assert.strictEqual(store2._gardens.get(slug).status, 'publishing');
+    row.status = 'published';
+    row.browseKey = 'published';
+    let hidden = await service2.adminHideGarden(ADMIN, { slug });
+    assert.strictEqual(hidden.status, 'hidden-admin');
+    // Re-hiding a hidden garden stays allowed (auto and admin).
+    store2._gardens.get(slug).status = 'hidden-auto';
+    hidden = await service2.adminHideGarden(ADMIN, { slug });
+    assert.strictEqual(hidden.status, 'hidden-admin');
+    hidden = await service2.adminHideGarden(ADMIN, { slug });
+    assert.strictEqual(hidden.status, 'hidden-admin');
+  });
+
   await check('admin list pages the whole scan: match beyond first 200, limit stays newest-first', async () => {
     const { service, store } = makeService();
     const seed = (id, status, updatedAt) => store._gardens.set(id, {
@@ -1071,6 +1129,21 @@ async function main() {
     assert.ok(!handler.includes("headers['x-forwarded-for']"), 'spoofable forwarded header is never consulted');
     assert.ok(!handler.includes('X-Forwarded-For'), 'spoofable forwarded header is never consulted');
     assert.ok(!handler.includes('async putGarden('), 'no unconditional full-row garden put');
+    // TOKEN is a DynamoDB reserved word: the SearchToken key
+    // condition must alias it (in-memory tests bypass DynamoDB
+    // expression parsing, so pin the handler source directly).
+    assert.ok(
+      handler.includes("KeyConditionExpression: '#token = :token'"),
+      'queryToken aliases the reserved word token'
+    );
+    assert.ok(
+      handler.includes("ExpressionAttributeNames: { '#token': 'token' }"),
+      'queryToken defines the #token alias'
+    );
+    assert.ok(
+      !handler.includes("KeyConditionExpression: 'token = :token'"),
+      'no unaliased reserved-word token key condition'
+    );
     assert.ok(!handler.includes('publicApiKey'));
   });
 
