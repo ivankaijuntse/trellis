@@ -486,6 +486,19 @@
     // see the space unmarked; cleared below only once the whole
     // chain queued (or the failed copy was deleted).
     markPlanting(space.id, markerStorage);
+    // Failure cleanup (board #776): unmark only after the
+    // half-planted copy is actually deleted. If deleteSpace
+    // also fails, the partial space still exists locally, so
+    // the marker must stay or the sync poll would push it to
+    // other devices; the original plant error still surfaces.
+    function cleanupFailedPlant(err) {
+      return store.deleteSpace(space.id).then(function () {
+        unmarkPlanting(space.id, markerStorage);
+        throw err;
+      }, function () {
+        throw err;
+      });
+    }
     return store.deviceId().then(function (deviceId) {
       var clock = Oplog.createClock(deviceId);
       function edit(type, payload) {
@@ -535,25 +548,13 @@
       }).then(function (stored) {
         unmarkPlanting(space.id, markerStorage);
         return stored;
-      }).catch(function (err) {
-        return store.deleteSpace(space.id).catch(function () {
-          return null;
-        }).then(function () {
-          unmarkPlanting(space.id, markerStorage);
-          throw err;
-        });
-      });
+      }).catch(cleanupFailedPlant);
     }).catch(function (err) {
       // deviceId() itself failed before the chain existed (the
-      // chain catch above rethrows here too; delete/unmark are
-      // idempotent): never strand the marker on a space that
-      // was not planted.
-      return store.deleteSpace(space.id).catch(function () {
-        return null;
-      }).then(function () {
-        unmarkPlanting(space.id, markerStorage);
-        throw err;
-      });
+      // chain catch above rethrows here too, so cleanup retries
+      // the delete; it is idempotent, and the marker clears
+      // only once a delete succeeds).
+      return cleanupFailedPlant(err);
     });
   }
 
