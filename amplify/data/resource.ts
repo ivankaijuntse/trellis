@@ -1,6 +1,7 @@
 import { type ClientSchema, a, defineData } from '@aws-amplify/backend';
 import { appendOps } from '../functions/appendOps/resource';
 import { opsSince } from '../functions/opsSince/resource';
+import { gardens } from '../functions/gardens/resource';
 
 /*
  * Trellis data API — lane G (board #628), design board #617.
@@ -8,11 +9,20 @@ import { opsSince } from '../functions/opsSince/resource';
  * Private spaces are owner/member only and reached through the
  * role-checked appendOps / opsSince Lambda operations, never by
  * direct table access from clients: Op, OpDedupe, SpaceCounter
- * and SpaceMember grant no client authorization at all. There is
- * no guest access and no API-key mode in P1 (public gardens are
- * P2 copies in separate public tables). Default auth is the
- * Cognito user pool. Space.owner and SpaceMember.userId both hold
- * the Cognito sub.
+ * and SpaceMember grant no client authorization at all. Default
+ * auth is the Cognito user pool. Space.owner and
+ * SpaceMember.userId both hold the Cognito sub.
+ *
+ * P2 gardens (board #720): PublicGarden/PublicNote/PublicEdge/
+ * SearchToken/Report are likewise raw internal tables with no
+ * GraphQL model surface. Guests reach only the browse/search/
+ * get/report custom queries below via identity-pool IAM
+ * (guest rule, never publicApiKey — no API-key mode exists);
+ * the gardens Lambda filters hidden gardens server-side and
+ * strips ownerId/spaceId from every non-admin projection, so a
+ * guest read cannot reach private tables or fields. Publish/
+ * unpublish/myGardens are authenticated; admin operations need
+ * the Admins group (also re-checked in the Lambda).
  *
  * No subscription in P1: a spaceId-only subscription filter would
  * leak opIds/seqs to any signed-in user who learns a spaceId, and
@@ -81,6 +91,181 @@ const schema = a
       .returns(a.ref('OpsSinceResult'))
       .handler(a.handler.function(opsSince))
       .authorization((allow) => [allow.authenticated()]),
+
+    // ---- P2 gardens (board #720) ----
+    // GardenSummary is the guest-safe projection: no ownerId, no
+    // spaceId, no email — display name only.
+    GardenSummary: a.customType({
+      id: a.id().required(),
+      slug: a.string().required(),
+      title: a.string().required(),
+      blurb: a.string(),
+      tags: a.string().array(),
+      displayName: a.string().required(),
+      rootId: a.string(),
+      noteCount: a.integer().required(),
+      edgeCount: a.integer().required(),
+      publishedSeq: a.integer().required(),
+      publishedAt: a.string().required(),
+      updatedAt: a.string().required(),
+      status: a.string().required(),
+    }),
+
+    MyGarden: a.customType({
+      id: a.id().required(),
+      slug: a.string().required(),
+      title: a.string().required(),
+      blurb: a.string(),
+      tags: a.string().array(),
+      displayName: a.string().required(),
+      rootId: a.string(),
+      noteCount: a.integer().required(),
+      edgeCount: a.integer().required(),
+      publishedSeq: a.integer().required(),
+      publishedAt: a.string().required(),
+      updatedAt: a.string().required(),
+      status: a.string().required(),
+      spaceId: a.id().required(),
+    }),
+
+    AdminGarden: a.customType({
+      id: a.id().required(),
+      slug: a.string().required(),
+      title: a.string().required(),
+      blurb: a.string(),
+      tags: a.string().array(),
+      displayName: a.string().required(),
+      rootId: a.string(),
+      noteCount: a.integer().required(),
+      edgeCount: a.integer().required(),
+      publishedSeq: a.integer().required(),
+      publishedAt: a.string().required(),
+      updatedAt: a.string().required(),
+      status: a.string().required(),
+      spaceId: a.id().required(),
+      ownerId: a.string().required(),
+      reportCount: a.integer().required(),
+    }),
+
+    GardenPage: a.customType({
+      garden: a.ref('GardenSummary').required(),
+      // Public-safe note/edge copies as JSON (whitelisted fields
+      // only, see gardens-core sanitizeSnapshot).
+      notes: a.json().array().required(),
+      edges: a.json().array().required(),
+    }),
+
+    GardenSearchResult: a.customType({
+      garden: a.ref('GardenSummary').required(),
+      score: a.integer().required(),
+      matchedNoteIds: a.string().array().required(),
+    }),
+
+    GardenDeleteResult: a.customType({
+      slug: a.string().required(),
+      deleted: a.boolean().required(),
+    }),
+
+    ReportResult: a.customType({
+      slug: a.string().required(),
+      status: a.string().required(),
+      reportCount: a.integer().required(),
+      autoHidden: a.boolean().required(),
+    }),
+
+    publishGarden: a
+      .mutation()
+      .arguments({
+        spaceId: a.id().required(),
+        slug: a.string().required(),
+        title: a.string().required(),
+        blurb: a.string(),
+        tags: a.string().array(),
+        displayName: a.string().required(),
+        // Client space snapshot (contract v1 shape) as JSON; the
+        // Lambda whitelists public-safe fields into the copy.
+        snapshot: a.json().required(),
+      })
+      .returns(a.ref('GardenSummary'))
+      .handler(a.handler.function(gardens))
+      .authorization((allow) => [allow.authenticated()]),
+
+    unpublishGarden: a
+      .mutation()
+      .arguments({ slug: a.string().required() })
+      .returns(a.ref('GardenDeleteResult'))
+      .handler(a.handler.function(gardens))
+      .authorization((allow) => [allow.authenticated()]),
+
+    browseGardens: a
+      .query()
+      .arguments({ tag: a.string(), limit: a.integer() })
+      .returns(a.ref('GardenSummary').array())
+      .handler(a.handler.function(gardens))
+      .authorization((allow) => [allow.guest(), allow.authenticated()]),
+
+    searchGardens: a
+      .query()
+      .arguments({ q: a.string().required(), limit: a.integer() })
+      .returns(a.ref('GardenSearchResult').array())
+      .handler(a.handler.function(gardens))
+      .authorization((allow) => [allow.guest(), allow.authenticated()]),
+
+    getGarden: a
+      .query()
+      .arguments({ slug: a.string().required() })
+      .returns(a.ref('GardenPage'))
+      .handler(a.handler.function(gardens))
+      .authorization((allow) => [allow.guest(), allow.authenticated()]),
+
+    myGardens: a
+      .query()
+      .returns(a.ref('MyGarden').array())
+      .handler(a.handler.function(gardens))
+      .authorization((allow) => [allow.authenticated()]),
+
+    reportGarden: a
+      .mutation()
+      .arguments({
+        slug: a.string().required(),
+        reason: a.string().required(),
+        detail: a.string(),
+        reporterToken: a.string(),
+      })
+      .returns(a.ref('ReportResult'))
+      .handler(a.handler.function(gardens))
+      .authorization((allow) => [allow.guest(), allow.authenticated()]),
+
+    adminListGardens: a
+      .query()
+      .arguments({ status: a.string(), limit: a.integer() })
+      .returns(a.ref('AdminGarden').array())
+      .handler(a.handler.function(gardens))
+      .authorization((allow) => [allow.groups(['Admins'])]),
+
+    adminHideGarden: a
+      .mutation()
+      .arguments({ slug: a.string().required() })
+      .returns(a.ref('AdminGarden'))
+      .handler(a.handler.function(gardens))
+      .authorization((allow) => [allow.groups(['Admins'])]),
+
+    adminRestoreGarden: a
+      .mutation()
+      .arguments({ slug: a.string().required() })
+      .returns(a.ref('AdminGarden'))
+      .handler(a.handler.function(gardens))
+      .authorization((allow) => [allow.groups(['Admins'])]),
+
+    adminSetPublisherBan: a
+      .mutation()
+      .arguments({
+        slug: a.string().required(),
+        banned: a.boolean().required(),
+      })
+      .returns(a.ref('AdminGarden'))
+      .handler(a.handler.function(gardens))
+      .authorization((allow) => [allow.groups(['Admins'])]),
 
   });
 // No schema-level authorization (board #660): every model and

@@ -380,9 +380,11 @@ async function main() {
     const read = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
     assert.ok(read('amplify/functions/opsSince/handler.ts').includes('ConsistentRead: true'));
     const data = read('amplify/data/resource.ts');
-    // Only the two custom operations keep allow.authenticated();
-    // the schema-level grant is gone.
-    assert.strictEqual((data.match(/allow\.authenticated\(\)/g) || []).length, 2);
+    // No schema-level grant: authenticated() appears only on the
+    // P1 ops, publish/unpublish/myGardens, and the 4 guest garden
+    // ops (board #720); the exact surface is pinned in
+    // tests/gardens-backend.test.cjs.
+    assert.strictEqual((data.match(/allow\.authenticated\(\)/g) || []).length, 9);
     const handler = read('amplify/functions/appendOps/handler.ts');
     assert.ok(handler.includes('writeOpRows'), 'tx2 goes through writeOpRows');
     assert.ok(!handler.includes('op.actorId || userId'), 'no client actorId fallback');
@@ -411,7 +413,10 @@ async function main() {
     // identityClaim('sub'); PR #8 deny-all models stay out.
     const data = read('amplify/data/resource.ts');
     assert.ok(!data.includes('allow.resource('), 'no GraphQL resource grant');
-    assert.ok(!data.includes('allow.guest(') && !data.includes('allow.publicApiKey('));
+    // P2 gardens (board #720) add guest access on exactly the 4
+    // public garden ops; API-key mode stays out entirely.
+    assert.strictEqual((data.match(/allow\.guest\(\)/g) || []).length, 4);
+    assert.ok(!data.includes('allow.publicApiKey('));
     assert.ok(!data.includes('.to([])'), 'no deny-all model rules');
     assert.strictEqual((data.match(/allow\.owner\(\)\.identityClaim\('sub'\)/g) || []).length, 1);
     const backend = read('amplify/backend.ts');
