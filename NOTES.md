@@ -444,3 +444,29 @@ this command is the check of record and PRs quote its output.
   checks in `tests/app.test.cjs` (8 checks; oversized
   title/body/space-name queue no op, at-limit and later valid
   edits still queue). The #700/#702/#704 fixes are unchanged.
+
+- 2026-12-28 (board #721, lane I gardens frontend):
+  `public/js/gardens.js` + `public/css/gardens.css`, mounted from
+  `public/index.html` (`#gardens` section, script after app.js):
+  signed-out browse/search, read-only garden page,
+  publish/unpublish flow (slug/title/blurb/tags/display name +
+  licence checkbox), plant-a-copy, report button, admin
+  hide/restore page. Transport adapter contract for the #720
+  backend lane: `window.TrellisGardensTransport` with
+  `list/search/get/publish(form, snapshot)/unpublish/report(slug,
+  reporterKey)/adminList/adminHide/adminRestore`, all returning
+  promises of public garden objects; until it exists the UI runs
+  a clearly labelled in-memory stub with demo gardens (nothing
+  leaves the device) implementing slug first-come, report
+  auto-hide at 3 distinct reporters, admin hide/restore.
+  Plant-a-copy prefers `window.TrellisGardenImport.importGarden`
+  (#722) and falls back to a local IndexedDB copy with remapped
+  ids + attribution note. Security: `normalizeGarden` whitelists
+  public fields (owner email/id dropped before rendering),
+  garden content renders text-only via textContent (no
+  innerHTML), links are inert plain text, lengths capped.
+  Licence wording is PROVISIONAL "CC BY 4.0 (provisional — owner
+  to confirm)" in the form and snapshot; owner must confirm
+  legal terms before live publish. Tests:
+  `tests/gardens.test.cjs` (escaping, whitelist, validation,
+  search ranking/hidden exclusion, stub rules).
