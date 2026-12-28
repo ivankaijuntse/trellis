@@ -21,7 +21,9 @@
  *  6. a space still being planted (board #770 marker) is
  *     excluded from syncAllSpaces/syncOne until planting
  *     completes, so no partial copy reaches other devices;
- *  7. backend text limits (title/space name 1000, body 100000)
+ *  7. the same exclusion holds via the localStorage marker
+ *     key when gardens.js failed to load (board #776);
+ *  8. backend text limits (title/space name 1000, body 100000)
  *     are enforced before an op is queued, so an oversized
  *     paste cannot poison the outbox and a later valid edit
  *     still queues (board #706).
@@ -173,10 +175,19 @@ async function boot(options) {
           },
         }) }
       : {},
-    TrellisGardens: {
+    // gardensMissing models gardens.js failing to load: app.js
+    // must fall back to reading the marker localStorage key
+    // directly (board #776).
+    TrellisGardens: options && options.gardensMissing ? undefined : {
       isPlanting: (id) =>
         !!options && Array.isArray(options.planting) &&
         options.planting.indexOf(id) !== -1,
+    },
+    localStorage: {
+      getItem: (key) => key === 'trellis.gardens.planting' &&
+          options && Array.isArray(options.planting)
+        ? JSON.stringify(options.planting)
+        : null,
     },
     TrellisAuthUi: live ? { mountAuthShell: () => {} } : {},
     TrellisBackend: live
@@ -444,6 +455,20 @@ async function main() {
     'app: planting space is excluded from sync until marker clears',
     async () => {
       const app = await boot({ live: true, planting: ['s2'] });
+      await flush();
+      assert.deepStrictEqual(app.ensured, ['s1'],
+        'ensureSpace never runs for the half-planted space');
+      assert.deepStrictEqual(app.synced, ['s1'],
+        'syncAllSpaces pushes/pulls only the completed space');
+    }
+  );
+
+  await check(
+    'app: planting exclusion holds via localStorage if gardens.js missing',
+    async () => {
+      const app = await boot({
+        live: true, planting: ['s2'], gardensMissing: true,
+      });
       await flush();
       assert.deepStrictEqual(app.ensured, ['s1'],
         'ensureSpace never runs for the half-planted space');

@@ -351,6 +351,66 @@ async function main() {
       'marker cleared after cleanup, space not stranded marked');
   });
 
+  await check('plant marker: retained when cleanup deleteSpace fails', async () => {
+    // Double failure (board #776): the plant chain fails AND
+    // deleting the half-planted copy fails. The partial space
+    // still exists, so clearing the marker would make it
+    // sync-eligible; it must stay marked (local-only, delete
+    // locally to discard) and the plant error must surface.
+    const markerStorage = createFakeLocalStorage();
+    const store = await Storage.openStore({
+      indexedDB: createFakeIndexedDB(),
+      localStorage: createFakeLocalStorage(),
+    });
+    const space = Model.createSpace({ name: 'Stuck plant' });
+    space.notes.n1 = {
+      id: 'n1', title: 'Root', body: '', x: 0, y: 0, color: null,
+      pinned: false, collapsed: false, createdAt: 1, updatedAt: 1,
+    };
+    space.rootId = 'n1';
+    let deletes = 0;
+    const failing = Object.assign({}, store, {
+      localEdit: () => Promise.resolve({ applied: false, reason: 'nope' }),
+      deleteSpace: () => {
+        deletes += 1;
+        return Promise.reject(new Error('delete failed'));
+      },
+    });
+    await assert.rejects(
+      Gardens.queuePlantedSpace(
+        failing, space, Model, Oplog, { markerStorage }),
+      /rejected: nope/);
+    assert.ok(deletes >= 1, 'cleanup delete attempted');
+    assert.notStrictEqual(await store.getSpace(space.id), null,
+      'partial space still exists locally');
+    assert.strictEqual(Gardens.isPlanting(space.id, markerStorage), true,
+      'marker retained while the partial copy exists');
+    Gardens.unmarkPlanting(space.id, markerStorage);
+  });
+
+  await check('plant marker: retained when deviceId and deleteSpace fail', async () => {
+    // The outer handler (deviceId() failed before the chain
+    // existed) follows the same rule: no successful delete, no
+    // unmark (board #776).
+    const markerStorage = createFakeLocalStorage();
+    const store = await Storage.openStore({
+      indexedDB: createFakeIndexedDB(),
+      localStorage: createFakeLocalStorage(),
+    });
+    const space = Model.createSpace({ name: 'No device plant' });
+    const failing = Object.assign({}, store, {
+      deviceId: () => Promise.reject(new Error('no device id')),
+      deleteSpace: () => Promise.reject(new Error('delete failed')),
+    });
+    await assert.rejects(
+      Gardens.queuePlantedSpace(
+        failing, space, Model, Oplog, { markerStorage }),
+      /no device id/);
+    assert.strictEqual(Gardens.isPlanting(space.id, markerStorage), true,
+      'marker retained when cleanup delete failed');
+    Gardens.unmarkPlanting(space.id, markerStorage);
+  });
+
   await check('plant marker: persisted ids survive a reload read', () => {
     const markerStorage = createFakeLocalStorage();
     Gardens.markPlanting('space-half', markerStorage);

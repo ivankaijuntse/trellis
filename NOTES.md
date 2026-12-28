@@ -892,3 +892,18 @@ content edits ship as a PR here, then the publish step re-runs.
   `tests/model.test.cjs`, `tests/gardens.test.cjs`, and
   `tests/garden-import.test.cjs`. Contract change flagged
   for muse-integrator (Tier B); no AWS deploy.
+- 2026-12-28 (board #776, Codex P2 + advisory P3 from PR #15
+  review): plant-marker cleanup in `queuePlantedSpace`
+  (`public/js/gardens.js`) now clears the planting marker only
+  after the cleanup `deleteSpace` succeeds, in both failure
+  handlers (op-chain failure and `deviceId()` failure, via a
+  shared `cleanupFailedPlant`). Previously a double failure
+  (plant fails + delete rejects) unmarked the still-existing
+  partial space, making it sync-eligible; now it stays marked
+  local-only until deleted locally, and the original plant
+  error still surfaces. Regression checks pin marker retention
+  on both double-failure paths in `tests/gardens.test.cjs`,
+  and `tests/app.test.cjs` now also pins the gardens.js-missing
+  fallback: app.js reads the `trellis.gardens.planting`
+  localStorage key directly and still excludes the space from
+  sync. No AWS deploy.
