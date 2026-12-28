@@ -1,0 +1,44 @@
+/* Trellis public gardens (board #721). Plain CSS, no build step;
+   matches the app shell palette in app.css. */
+#gardens {
+  border-top: 1px solid #143f3230;
+  padding: 20px;
+  max-width: 1100px;
+  margin: 0 auto;
+  width: 100%;
+}
+.gardens-title { font-size: 20px; margin: 0 0 8px; }
+.gardens-status { color: #466054; font-size: 14px; min-height: 1.2em; }
+.gardens-search {
+  display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0;
+}
+.gardens-input {
+  flex: 1 1 220px; padding: 8px 12px; font: inherit; color: inherit;
+  border: 1px solid #aac5ab; border-radius: 24px; background: #fffdf4;
+}
+.gardens-results {
+  display: grid; gap: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+}
+.gardens-card, .gardens-note {
+  background: #fffdf4; border: 1px solid #aac5ab; border-radius: 12px;
+  padding: 14px; box-shadow: 0 2px 8px #143f3218;
+  overflow-wrap: anywhere;
+}
+.gardens-card h3, .gardens-card h4, .gardens-note h4 { margin: 0 0 6px; }
+.gardens-byline { color: #466054; font-size: 13px; margin: 0 0 8px; }
+.gardens-tags { color: #25614d; font-size: 13px; }
+.gardens-garden-title { font: 26px Georgia, serif; margin: 12px 0 4px; }
+.gardens-note { margin: 10px 0; }
+.gardens-note p { white-space: pre-wrap; margin: 4px 0; }
+.gardens-links { color: #466054; }
+.gardens-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0; }
+.gardens-form { display: grid; gap: 12px; max-width: 560px; }
+.gardens-field { display: grid; gap: 4px; font-size: 14px; }
+.gardens-field .gardens-input { border-radius: 8px; }
+.gardens-errors { color: #a33b12; min-height: 1.2em; }
+@media (max-width: 700px) {
+  #gardens { padding: 14px; }
+  .gardens-search { flex-direction: column; }
+  .gardens-search .gardens-btn { width: 100%; }
+}

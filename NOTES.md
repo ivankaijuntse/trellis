@@ -696,6 +696,95 @@ content edits ship as a PR here, then the publish step re-runs.
   rejected (owner retry then completes), `publishing` hide
   rejected, and settled states still hiding, in
   `tests/gardens-backend.test.cjs` (28 checks).
+- 2026-12-28 (board #721, lane I gardens frontend):
+  `public/js/gardens.js` + `public/css/gardens.css`, mounted from
+  `public/index.html` (`#gardens` section, script after app.js):
+  signed-out browse/search, read-only garden page,
+  publish/unpublish flow (slug/title/blurb/tags/display name +
+  licence checkbox), plant-a-copy, report button, admin
+  hide/restore page. Transport adapter contract for the #720
+  backend lane: `window.TrellisGardensTransport` with
+  `list/search/get/publish(form, snapshot)/unpublish/report(slug,
+  reporterKey)/adminList/adminHide/adminRestore`, all returning
+  promises of public garden objects; until it exists the UI runs
+  a clearly labelled in-memory stub with demo gardens (nothing
+  leaves the device) implementing slug first-come, report
+  auto-hide at 3 distinct reporters, admin hide/restore.
+  Plant-a-copy prefers `window.TrellisGardenImport.importGarden`
+  (#722) and falls back to a local IndexedDB copy with remapped
+  ids + attribution note. Security: `normalizeGarden` whitelists
+  public fields (owner email/id dropped before rendering),
+  garden content renders text-only via textContent (no
+  innerHTML), links are inert plain text, lengths capped.
+  Licence wording is PROVISIONAL "CC BY 4.0 (provisional — owner
+  to confirm)" in the form and snapshot; owner must confirm
+  legal terms before live publish. Tests:
+  `tests/gardens.test.cjs` (escaping, whitelist, validation,
+  search ranking/hidden exclusion, stub rules).
+- 2026-12-28 (board #762, gardens frontend rebase+wire): PR #11
+  merged onto main `4b8554e` (gardens backend PR #12; merge
+  commit, no force-push) and the stub transport wired to the
+  real contract in `public/js/gardens.js` only (lane I files +
+  `garden-import.js` script tag in `index.html`; garden-seeds
+  stays deploy data, not loaded by the UI).
+  `createLiveTransport` calls browse/search/get/report as guest
+  (identity-pool IAM: Cognito Identity GetId/
+  GetCredentialsForIdentity + SigV4-signed AppSync POST, cached
+  credentials) or with the Cognito ID token when signed in, and
+  publish/unpublish/myGardens/admin* signed-in only (fresh
+  `TrellisBackend.createCognitoAuth` per call so a sign-in after
+  mount is seen; same localStorage session). Config is parsed
+  from `amplify_outputs.json` (`parseGardenOutputs`, identity
+  pool id included); missing/malformed config falls back to the
+  labelled demo stub, and `window.TrellisGardensTransport` still
+  overrides. Snapshot helpers conform to #722:
+  `snapshotFromSpace` emits the trellis-garden snapshot
+  (notes/links maps, canonical opposition ids, author.id null),
+  publish sends it as the AWSJSON `snapshot` argument with the
+  space id, and plant-a-copy converts the fetched garden via
+  `gardenToSnapshot` into `TrellisGardenImport.plantCopy`
+  (attribution note included), with the local-copy fallback
+  kept. Frontend validation mirrors gardens-core (slug 3-63 +
+  reserved names, tag slugification, email/URL display names
+  refused, 20k note-body publish cap pre-checked);
+  `normalizeGarden` maps hidden-auto/hidden-admin to hidden
+  (exact value in `rawStatus` for admin), parses ISO
+  publishedAt, and still drops ownerId/spaceId from admin/my
+  projections before rendering. Search results keep server
+  ranking (no client re-filter). Licence wording remains
+  PROVISIONAL pending owner confirmation; the backend does not
+  store/return a licence field, so live garden pages show no
+  licence line until that is settled. Tests:
+  `tests/gardens.test.cjs` 21 checks (mock-fetch live transport:
+  guest SigV4 shape + credential caching, search order, AWSJSON
+  get, NOT_FOUND->null, publish variables/sign-in gate, report/
+  admin mapping, detect live-vs-stub; snapshot validated by
+  both garden-import and backend sanitizeSnapshot); full
+  `node tests/run-all.cjs` 10/10 suites. Owner deploy verify
+  (amplify/README step 6) still owed: signed-out browse/search/
+  open/plant/report and admin restore against the real backend
+  cannot be exercised from here (no deploy/AWS access).
+- 2026-12-28 (board #765, plant-a-copy outbox sync): fixing the
+  #732 Tier B / Codex P2 finding on PR #11 — plant-a-copy stored
+  the copied space with `putSpace` only, queueing zero outbox
+  ops, so sync (`ensureSpace` metadata + outbox upload) left a
+  second device with an empty space. Both plant paths in
+  `public/js/gardens.js` (the `TrellisGardenImport.plantCopy`
+  path and the local-copy fallback) now go through the exported
+  `queuePlantedSpace(store, space, Model, Oplog)`: normalize,
+  `putSpace` an empty shell (name/theme/autoTidy ride
+  `ensureSpace`), then replay every copied note (attribution
+  note included), edge and `space.setRoot` through
+  `store.localEdit` with ops minted from `store.deviceId()`,
+  mirroring app.js `createSpace`. A rejected op or any failure
+  deletes the half-planted space instead of leaving an
+  unsyncable copy; without `TrellisModel`/`TrellisOplog` the UI
+  refuses rather than planting local-only. Large gardens queue
+  one op per note/edge (sync chunking already honours the
+  50-op/256KB batch caps). Pinned by a `tests/gardens.test.cjs`
+  check asserting the exact outbox op sequence and that
+  replaying those ops onto a fresh shell converges to the
+  planted notes/links/root/attribution.
 - 2026-12-28 (board #744, deferred P2s from PR #12 advisory
   #741/#743): publisher ban scope + SearchToken crash cleanup.
   `adminSetPublisherBan` now hides every `published` garden the
