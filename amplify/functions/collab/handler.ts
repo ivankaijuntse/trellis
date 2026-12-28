@@ -39,6 +39,30 @@ async function queryAll(params: any, limit: number) {
   return items.slice(0, limit);
 }
 
+// Condition pinning a member-row Put to the state the core just
+// read (memberExpectation in collab-core, board #801): no row
+// read -> the row must still not exist (owner-profile creation,
+// first join); row read -> it must still exist with the same
+// updatedAt (attribute_not_exists(updatedAt) for legacy rows
+// without one). A concurrent delete/role change fails the
+// condition instead of being overwritten by a stale full row.
+function memberCondition(expected: any) {
+  if (!expected || !expected.exists) {
+    return { ConditionExpression: 'attribute_not_exists(spaceId)' };
+  }
+  if (expected.updatedAt === undefined || expected.updatedAt === null) {
+    return {
+      ConditionExpression:
+        'attribute_exists(spaceId) AND attribute_not_exists(updatedAt)',
+    };
+  }
+  return {
+    ConditionExpression:
+      'attribute_exists(spaceId) AND updatedAt = :expectedUpdatedAt',
+    ExpressionAttributeValues: { ':expectedUpdatedAt': expected.updatedAt },
+  };
+}
+
 const store = {
   getMember(spaceId: string, userId: string) {
     return getMember(spaceId, userId);
@@ -54,8 +78,23 @@ const store = {
       1000
     );
   },
-  async putMember(row: any) {
-    await doc.send(new PutCommand({ TableName: tables.member, Item: row }));
+  async putMember(row: any, expected?: any) {
+    // Conditional on the row state read by the core; false means
+    // it changed (or was deleted) concurrently and the core
+    // re-reads and retries / reports NOT_FOUND.
+    try {
+      await doc.send(
+        new PutCommand({
+          TableName: tables.member,
+          Item: row,
+          ...(expected ? memberCondition(expected) : {}),
+        })
+      );
+      return true;
+    } catch (err: any) {
+      if (err && err.name === 'ConditionalCheckFailedException') return false;
+      throw err;
+    }
   },
   async deleteMember(spaceId: string, userId: string) {
     await doc.send(
@@ -107,11 +146,15 @@ const store = {
       new DeleteCommand({ TableName: tables.invite, Key: { tokenHash } })
     );
   },
-  async acceptInvite({ tokenHash, nowEpoch, member }: any) {
+  async acceptInvite({ tokenHash, nowEpoch, member, expectedMember }: any) {
     // Single-use, atomically: the invite row is deleted only if
     // it still exists and is unexpired at transaction time, and
-    // the member row lands in the same transaction. A concurrent
-    // second accept cancels and reports INVITE_INVALID.
+    // the member row lands in the same transaction, conditioned
+    // on the member state the core read (board #801) so a
+    // concurrent demotion/removal cancels instead of being
+    // overwritten. A cancel leaves the invite intact; the core
+    // re-reads and retries, or reports INVITE_INVALID when the
+    // invite itself is gone.
     try {
       await doc.send(
         new TransactWriteCommand({
@@ -126,7 +169,11 @@ const store = {
               },
             },
             {
-              Put: { TableName: tables.member, Item: member },
+              Put: {
+                TableName: tables.member,
+                Item: member,
+                ...memberCondition(expectedMember),
+              },
             },
           ],
         })

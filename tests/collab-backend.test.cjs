@@ -21,6 +21,19 @@ async function check(name, fn) {
   console.log('ok -', name);
 }
 
+// Same rule as memberCondition in the collab handler: no row
+// read -> row must still not exist; row read -> still exists
+// with the same updatedAt (absent updatedAt matches absent).
+function matchesExpectation(current, expected) {
+  if (!expected) return true;
+  if (!expected.exists) return !current;
+  if (!current) return false;
+  if (expected.updatedAt === undefined || expected.updatedAt === null) {
+    return current.updatedAt === undefined || current.updatedAt === null;
+  }
+  return current.updatedAt === expected.updatedAt;
+}
+
 function makeStore() {
   const members = new Map(); // spaceId|userId -> row
   const invites = new Map(); // tokenHash -> row
@@ -39,8 +52,17 @@ function makeStore() {
         .filter((r) => r.spaceId === spaceId)
         .map(clone);
     },
-    async putMember(row) {
-      members.set(row.spaceId + '|' + row.userId, clone(row));
+    // Mirrors the DynamoDB adapter's conditional Put (board
+    // #801): with an expectation, the write lands only if the
+    // current row is still in the state that was read; returns
+    // whether it landed. No expectation = unconditional (seeding).
+    async putMember(row, expected) {
+      const key = row.spaceId + '|' + row.userId;
+      if (!matchesExpectation(members.get(key) || null, expected)) {
+        return false;
+      }
+      members.set(key, clone(row));
+      return true;
     },
     async deleteMember(spaceId, userId) {
       members.delete(spaceId + '|' + userId);
@@ -62,11 +84,18 @@ function makeStore() {
     async deleteInvite(tokenHash) {
       invites.delete(tokenHash);
     },
-    async acceptInvite({ tokenHash, nowEpoch, member }) {
+    async acceptInvite({ tokenHash, nowEpoch, member, expectedMember }) {
+      // Transaction semantics: both conditions are checked
+      // before either write, so a member-condition cancel
+      // leaves the invite intact for the core's retry.
       const row = invites.get(tokenHash);
       if (!row || row.expiresAtEpoch <= nowEpoch) return false;
+      const key = member.spaceId + '|' + member.userId;
+      if (!matchesExpectation(members.get(key) || null, expectedMember)) {
+        return false;
+      }
       invites.delete(tokenHash);
-      members.set(member.spaceId + '|' + member.userId, clone(member));
+      members.set(key, clone(member));
       return true;
     },
     async getPresence(spaceId, userId) {
@@ -446,6 +475,128 @@ async function main() {
     );
   });
 
+  await check('member write races: no resurrection, no demotion revert (board #801)', async () => {
+    // Delete between read and put: an in-flight self profile
+    // update must not resurrect a member the owner just removed.
+    {
+      const store = await seededStore();
+      store._members.get('space-1|' + EDITOR.userId).updatedAt =
+        '2026-12-28T19:59:00Z';
+      const service = makeService(store);
+      const realPut = store.putMember.bind(store);
+      let raced = false;
+      store.putMember = async (row, expected) => {
+        if (!raced) {
+          raced = true;
+          store._members.delete('space-1|' + EDITOR.userId);
+        }
+        return realPut(row, expected);
+      };
+      await rejects(
+        service.updateSpaceMember(EDITOR, {
+          spaceId: 'space-1', userId: EDITOR.userId, displayName: 'Ghost',
+        }),
+        /NOT_FOUND/
+      );
+      assert.ok(
+        !store._members.has('space-1|' + EDITOR.userId),
+        'removed member not resurrected'
+      );
+      const members = await service.listSpaceMembers(OWNER, { spaceId: 'space-1' });
+      assert.deepStrictEqual(
+        members.map((m) => m.userId),
+        [OWNER.userId, VIEWER.userId]
+      );
+    }
+    // Demote between read and put: a self profile update retries
+    // on the fresh row and preserves the demoted role.
+    {
+      const store = await seededStore();
+      store._members.get('space-1|' + EDITOR.userId).updatedAt =
+        '2026-12-28T19:59:00Z';
+      const service = makeService(store);
+      const realPut = store.putMember.bind(store);
+      let raced = false;
+      store.putMember = async (row, expected) => {
+        if (!raced) {
+          raced = true;
+          const current = store._members.get('space-1|' + EDITOR.userId);
+          current.role = 'viewer';
+          current.updatedAt = '2026-12-28T20:00:01Z';
+        }
+        return realPut(row, expected);
+      };
+      const profile = await service.updateSpaceMember(EDITOR, {
+        spaceId: 'space-1', userId: EDITOR.userId, displayName: 'Eddie',
+      });
+      assert.strictEqual(profile.role, 'viewer', 'demotion preserved');
+      assert.strictEqual(profile.displayName, 'Eddie');
+      assert.strictEqual(
+        store._members.get('space-1|' + EDITOR.userId).role, 'viewer'
+      );
+    }
+    // Demote between read and accept: accepting a viewer invite
+    // as a (stale-read) editor must not revert the owner's
+    // concurrent demotion; the cancelled transaction leaves the
+    // invite intact and the retry lands as viewer.
+    {
+      const store = await seededStore();
+      store._members.get('space-1|' + EDITOR.userId).updatedAt =
+        '2026-12-28T19:59:00Z';
+      const service = makeService(store);
+      const created = await service.createSpaceInvite(OWNER, {
+        spaceId: 'space-1', email: EDITOR.email, role: 'viewer',
+      });
+      const realAccept = store.acceptInvite.bind(store);
+      let attempts = 0;
+      store.acceptInvite = async (args) => {
+        attempts += 1;
+        if (attempts === 1) {
+          const current = store._members.get('space-1|' + EDITOR.userId);
+          current.role = 'viewer';
+          current.updatedAt = '2026-12-28T20:00:01Z';
+        }
+        return realAccept(args);
+      };
+      const member = await service.acceptSpaceInvite(EDITOR, {
+        token: created.token,
+      });
+      assert.strictEqual(attempts, 2, 'cancelled accept retried');
+      assert.strictEqual(member.role, 'viewer', 'demotion not reverted');
+      assert.strictEqual(
+        store._members.get('space-1|' + EDITOR.userId).role, 'viewer'
+      );
+      assert.strictEqual(store._invites.size, 0, 'invite consumed once');
+    }
+    // Owner-profile creation race: a row appearing between the
+    // read and the attribute_not_exists put is updated from its
+    // fresh state, not overwritten blindly or duplicated.
+    {
+      const store = await seededStore();
+      const service = makeService(store);
+      const realPut = store.putMember.bind(store);
+      let raced = false;
+      store.putMember = async (row, expected) => {
+        if (!raced) {
+          raced = true;
+          store._members.set('space-1|' + OWNER.userId, {
+            spaceId: 'space-1', userId: OWNER.userId, role: 'owner',
+            displayName: 'First', color: 'leaf',
+            joinedAt: '2026-12-20T00:00:00Z',
+            updatedAt: '2026-12-28T20:00:01Z',
+          });
+        }
+        return realPut(row, expected);
+      };
+      const profile = await service.updateSpaceMember(OWNER, {
+        spaceId: 'space-1', userId: OWNER.userId, displayName: 'Boss',
+      });
+      assert.strictEqual(profile.role, 'owner');
+      assert.strictEqual(profile.displayName, 'Boss');
+      assert.strictEqual(profile.color, 'leaf', 'fresh row fields preserved');
+    }
+  });
+
   await check('dispatch: real AppSync event.fieldName shape for every op (board #787)', async () => {
     const store = await seededStore();
     const service = makeService(store);
@@ -530,6 +681,16 @@ async function main() {
     assert.ok(backend.includes("gardenTable('SpaceInvite', 'tokenHash'"));
     assert.ok(backend.includes("gardenTable('SpacePresence', 'spaceId', 'userId'"));
     assert.ok(backend.includes("'expiresAtEpoch'"), 'TTL attribute wired');
+    // Member writes are conditional in the DynamoDB adapter
+    // (board #801): update put and accept-transaction put both
+    // pin the row state the core read.
+    const handler = fs.readFileSync(
+      path.join(root, 'amplify/functions/collab/handler.ts'), 'utf8');
+    assert.ok(handler.includes('attribute_not_exists(spaceId)'));
+    assert.ok(handler.includes('attribute_exists(spaceId)'));
+    assert.ok(handler.includes('updatedAt = :expectedUpdatedAt'));
+    assert.ok(handler.includes('...memberCondition(expectedMember)'));
+    assert.ok(handler.includes('...(expected ? memberCondition(expected) : {})'));
     assert.doesNotMatch(
       data,
       /\b(?:SpaceInvite|SpacePresence|SpaceMember)\s*:\s*a\s*\.model\s*\(/,

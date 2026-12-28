@@ -153,6 +153,27 @@ export function presenceProjection(row) {
   };
 }
 
+/*
+ * Optimistic-concurrency expectation for a member-row write,
+ * derived from the row just read (board #801): the adapter
+ * conditions the Put on the row still being in exactly this
+ * state — attribute_not_exists(spaceId) when no row was read
+ * (owner-profile creation, first join), otherwise
+ * attribute_exists(spaceId) plus updatedAt still equal to the
+ * read value (attribute_not_exists(updatedAt) for legacy rows
+ * without one). A concurrent delete or role change therefore
+ * fails the write instead of being overwritten by a stale full
+ * row: a removed member cannot be resurrected by an in-flight
+ * profile update, and a demotion cannot be reverted by an
+ * in-flight invite accept. Callers re-read and retry on a
+ * failed condition.
+ */
+export function memberExpectation(existing) {
+  return existing
+    ? { exists: true, updatedAt: existing.updatedAt ?? null }
+    : { exists: false, updatedAt: null };
+}
+
 export function createCollabService({ store, getSpace, now, randomToken, randomId }) {
   const clock = now || (() => Date.now());
   const mintToken = randomToken || (() => randomBytes(32).toString('base64url'));
@@ -218,8 +239,12 @@ export function createCollabService({ store, getSpace, now, randomToken, randomI
     const nowMs = clock();
     const pending = (await store.listInvites(spaceId))
       .filter((row) => row.expiresAtEpoch * 1000 > nowMs);
-    // Re-inviting an address rotates its token: at most one live
-    // bearer token per (space, email) ever exists.
+    // Re-inviting an address rotates its token on a best-effort
+    // basis: pending invites are listed through the eventually
+    // consistent space-index GSI, so a just-created invite may be
+    // invisible here and its token can briefly stay live alongside
+    // the new one until a later rotation/revoke sees and deletes
+    // it. Each token is still single-use, email-bound and expiring.
     for (const row of pending.filter((r) => r.email === email)) {
       await store.deleteInvite(row.tokenHash);
     }
@@ -318,38 +343,55 @@ export function createCollabService({ store, getSpace, now, randomToken, randomI
         joinedAt: (ownerRow && ownerRow.joinedAt) ?? space.createdAt ?? null,
       });
     }
-    const existing = await store.getMember(invite.spaceId, caller.userId);
-    if (!existing) {
-      const members = await store.listMembers(invite.spaceId);
-      const count = members.filter((r) => r.userId !== space.owner).length;
-      if (count >= MAX_MEMBERS_PER_SPACE) {
-        throw codedError('QUOTA', 'this space has too many members');
+    // The member Put is conditioned on the member row still
+    // being in the state just read (memberExpectation), so a
+    // concurrent demotion/removal cancels the transaction
+    // instead of being overwritten from the stale read; the
+    // invite survives a cancel, so re-read and retry against
+    // the fresh row (board #801).
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const attemptMs = clock();
+      const existing = await store.getMember(invite.spaceId, caller.userId);
+      if (!existing) {
+        const members = await store.listMembers(invite.spaceId);
+        const count = members.filter((r) => r.userId !== space.owner).length;
+        if (count >= MAX_MEMBERS_PER_SPACE) {
+          throw codedError('QUOTA', 'this space has too many members');
+        }
+      }
+      // Accepting never downgrades an existing membership.
+      const role = existing && existing.role === 'editor' ? 'editor' : invite.role;
+      const member = {
+        __typename: 'SpaceMember',
+        spaceId: invite.spaceId,
+        userId: caller.userId,
+        role,
+        displayName: displayName ?? (existing && existing.displayName) ?? null,
+        color: color ?? (existing && existing.color) ?? null,
+        joinedAt: (existing && existing.joinedAt) ?? new Date(attemptMs).toISOString(),
+        updatedAt: new Date(attemptMs).toISOString(),
+      };
+      // Atomic in the adapter: delete the invite (conditioned on
+      // it still existing and being unexpired) and put the member
+      // row (conditioned on the state read above) in one
+      // transaction, so a token can never be spent twice and a
+      // concurrent member change is never overwritten.
+      const accepted = await store.acceptInvite({
+        tokenHash,
+        nowEpoch: Math.floor(attemptMs / 1000),
+        member,
+        expectedMember: memberExpectation(existing),
+      });
+      if (accepted) return memberProjection(member);
+      // Cancelled: either the invite was spent/revoked/expired
+      // concurrently (terminal, indistinguishable) or the
+      // member row changed under us (retry on the fresh row).
+      const current = await store.getInviteByHash(tokenHash);
+      if (!current || current.expiresAtEpoch * 1000 <= clock()) {
+        throw codedError('INVITE_INVALID', 'invite link is invalid or expired');
       }
     }
-    // Accepting never downgrades an existing membership.
-    const role = existing && existing.role === 'editor' ? 'editor' : invite.role;
-    const member = {
-      __typename: 'SpaceMember',
-      spaceId: invite.spaceId,
-      userId: caller.userId,
-      role,
-      displayName: displayName ?? (existing && existing.displayName) ?? null,
-      color: color ?? (existing && existing.color) ?? null,
-      joinedAt: (existing && existing.joinedAt) ?? new Date(nowMs).toISOString(),
-      updatedAt: new Date(nowMs).toISOString(),
-    };
-    // Atomic in the adapter: delete the invite (conditioned on it
-    // still existing and being unexpired) and put the member row
-    // in one transaction, so a token can never be spent twice.
-    const accepted = await store.acceptInvite({
-      tokenHash,
-      nowEpoch: Math.floor(nowMs / 1000),
-      member,
-    });
-    if (!accepted) {
-      throw codedError('INVITE_INVALID', 'invite link is invalid or expired');
-    }
-    return memberProjection(member);
+    throw codedError('TRANSIENT', 'membership changed concurrently; retry');
   }
 
   async function updateSpaceMember(caller, args) {
@@ -376,23 +418,35 @@ export function createCollabService({ store, getSpace, now, randomToken, randomI
     }
     const displayName = validateDisplayName(args.displayName);
     const color = validateColor(args.color);
-    const existing = await store.getMember(spaceId, args.userId);
-    if (!existing && !targetIsOwner) {
-      throw codedError('NOT_FOUND', 'no such member');
+    // Conditional put on the row state just read
+    // (memberExpectation): an in-flight profile/role update can
+    // never resurrect a member the owner just removed, nor
+    // revert a concurrent role change from a stale read. On a
+    // failed condition, re-read: a deleted row is NOT_FOUND, a
+    // changed row is updated from its fresh state (board #801).
+    // The owner-profile row is the one creation case
+    // (attribute_not_exists when no row was read).
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const existing = await store.getMember(spaceId, args.userId);
+      if (!existing && !targetIsOwner) {
+        throw codedError('NOT_FOUND', 'no such member');
+      }
+      const nowIso = new Date(clock()).toISOString();
+      const row = {
+        __typename: 'SpaceMember',
+        spaceId,
+        userId: args.userId,
+        role: targetIsOwner ? 'owner' : (args.role ?? existing.role),
+        displayName: displayName ?? (existing && existing.displayName) ?? null,
+        color: color ?? (existing && existing.color) ?? null,
+        joinedAt: (existing && existing.joinedAt) ?? space.createdAt ?? nowIso,
+        updatedAt: nowIso,
+      };
+      if (await store.putMember(row, memberExpectation(existing))) {
+        return memberProjection(row);
+      }
     }
-    const nowIso = new Date(clock()).toISOString();
-    const row = {
-      __typename: 'SpaceMember',
-      spaceId,
-      userId: args.userId,
-      role: targetIsOwner ? 'owner' : (args.role ?? existing.role),
-      displayName: displayName ?? (existing && existing.displayName) ?? null,
-      color: color ?? (existing && existing.color) ?? null,
-      joinedAt: (existing && existing.joinedAt) ?? space.createdAt ?? nowIso,
-      updatedAt: nowIso,
-    };
-    await store.putMember(row);
-    return memberProjection(row);
+    throw codedError('TRANSIENT', 'member changed concurrently; retry');
   }
 
   async function removeSpaceMember(caller, args) {

@@ -955,3 +955,22 @@ content edits ship as a PR here, then the publish step re-runs.
   licence wording, deploy/billing owner) and pre-submit cleanup
   (delete sandboxes, budget screenshot, final clean deploy from
   main, signed-out smoke). No AWS deploy.
+- 2026-12-28 (board #801, advisory #799 Finding 1 on PR #20):
+  collab member writes are now conditional on the row state
+  read (`memberExpectation` in `shared/collab-core.mjs`,
+  `memberCondition` in the collab handler): update puts require
+  `attribute_exists(spaceId)` + unchanged `updatedAt`
+  (`attribute_not_exists(spaceId)` only for owner-profile
+  creation), and the accept-invite transaction put is
+  conditioned the same way, so an in-flight profile update
+  cannot resurrect a removed member and an in-flight accept
+  cannot revert a concurrent demotion; both paths re-read and
+  retry on a failed condition (deleted row = `NOT_FOUND`,
+  spent invite = `INVITE_INVALID`). Invite-rotation comment
+  softened: rotation is best-effort because pending invites are
+  listed via the eventually consistent space-index GSI, so a
+  just-created token can briefly stay live beside its
+  replacement. Race regression check in
+  `tests/collab-backend.test.cjs` (delete/demote between read
+  and put, demote between read and accept, owner-profile
+  creation race) plus handler condition pins. No AWS deploy.
