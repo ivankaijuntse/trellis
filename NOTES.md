@@ -466,12 +466,18 @@ this command is the check of record and PRs quote its output.
   ≤200/token, ≤50 results, all query tokens must match).
   `getGarden` returns `{garden, notes[], edges[]}` JSON copies
   for plant-a-copy; `myGardens` adds `spaceId` for the owner.
-  Reports dedupe by distinct reporter (account or hashed
-  IP+device token, 20/day) and auto-hide at 3; Admins-group
+  Reports dedupe by distinct reporter (account, or hashed
+  source IP only for guests — the client `reporterToken` is
+  accepted for compatibility but never identity, and a missing
+  IP is one shared bucket; 20/day) and auto-hide at 3;
+  Admins-group
   `adminListGardens`/`adminHideGarden`/`adminRestoreGarden`/
   `adminSetPublisherBan` (restore clears reports, re-publish
-  never unhides, ban hides + blocks publish); unpublish
-  deletes public records only. Rules in
+  never unhides, ban hides + blocks publish); unpublish first
+  transitions the garden to non-public `unpublishing`
+  (field-only) and only then deletes public records, so a
+  mid-delete failure never leaves a partial snapshot
+  guest-visible and a retry completes it. Rules in
   `amplify/functions/shared/gardens-core.mjs`, pinned by
   `tests/gardens-backend.test.cjs`; deploy/verify handoff
   (Admins group, blocklist env, takedown email, signed-out
@@ -623,3 +629,24 @@ content edits ship as a PR here, then the publish step re-runs.
   (`NOT_FOUND` if the row was deleted mid-ban). Gated-store
   regression check forces that exact interleaving in
   `tests/gardens-backend.test.cjs` (22 checks).
+- 2026-12-28 (board #754, Codex P1+P2 on PR #12): guest
+  reporter identity and unpublish ordering. Guest reports now
+  key on the hashed AppSync-observed source IP only
+  (`identity.sourceIp` in `callerFromEvent`; the spoofable
+  `x-forwarded-for` header is never consulted and is not a
+  fallback): the client-supplied `reporterToken` is still
+  accepted for frontend compatibility but is never identity
+  and no longer required, so rotating it cannot mint distinct
+  reporters toward dedupe, the 20/day limit, or the 3-report
+  auto-hide; a missing IP is one shared bucket. `unpublishGarden`
+  first makes a field-only status transition to non-public
+  `unpublishing` (`browseKey=hidden`, excluded from
+  browse/search/guest-get) before deleting notes/edges/tokens/
+  reports and the garden row, so a mid-delete failure never
+  leaves a published garden with an incomplete snapshot
+  guest-visible, and a retry re-runs the sequence to
+  completion. Regression checks pin same-IP rotating tokens =
+  1 reporter/no auto-hide, 3 distinct IPs auto-hide, no-IP
+  shared bucket, and unpublish failure staying non-public
+  until the retry completes, in
+  `tests/gardens-backend.test.cjs` (24 checks).

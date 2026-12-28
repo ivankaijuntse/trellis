@@ -57,14 +57,18 @@ What this defines:
   titles+bodies (stopwords, ≤3000 postings/garden, ≤200
   postings/token, ≤50 results, all query tokens must match,
   field-weighted ranking). Reports dedupe by distinct reporter
-  (account, or hashed IP+device token for guests; 20/day cap)
+  (account, or hashed source IP only for guests — the client
+  `reporterToken` is accepted but never identity, missing IP
+  is one shared bucket; 20/day cap)
   and auto-hide at 3 distinct reports; `adminListGardens` /
   `adminHideGarden` / `adminRestoreGarden` /
   `adminSetPublisherBan` need the `Admins` group (resolver
   group check + Lambda re-check); restore clears report rows,
-  re-publish never unhides, and unpublish/takedown deletes the
-  public records only. `myGardens` lists the caller's gardens
-  (with `spaceId`) for the publish UI.
+  re-publish never unhides, and unpublish/takedown first
+  transitions the garden to non-public `unpublishing`, then
+  deletes the public records (a mid-delete failure stays
+  non-public and a retry completes it). `myGardens` lists the
+  caller's gardens (with `spaceId`) for the publish UI.
 - Snapshots/compaction are deferred **whole** (no storage bucket,
   no `SnapshotMeta` model): materializing a space server-side
   needs the model apply logic, deferred until after first deploy

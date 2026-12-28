@@ -426,8 +426,6 @@ function callerFromEvent(event: any) {
   const claims = identity.claims || {};
   let groups = claims['cognito:groups'] || [];
   if (typeof groups === 'string') groups = groups.split(/[,\s]+/).filter(Boolean);
-  const headers = (event && event.request && event.request.headers) || {};
-  const forwarded = headers['x-forwarded-for'] || headers['X-Forwarded-For'] || '';
   return {
     // Cognito sub for signed-in callers; guest (identity-pool)
     // identities have no sub and stay null everywhere below.
@@ -435,7 +433,12 @@ function callerFromEvent(event: any) {
     emailVerified:
       claims.email_verified === true || claims.email_verified === 'true',
     groups: Array.isArray(groups) ? groups : [],
-    ip: String(forwarded).split(',')[0].trim() || identity.sourceIp || '',
+    // AppSync-observed source IP only. x-forwarded-for is
+    // client-spoofable, so it is never consulted: a guest
+    // reporter identity must not be mintable by spoofing a
+    // header. Missing sourceIp stays '' (one shared bucket in
+    // the core), never a forwarded-header fallback.
+    ip: identity.sourceIp || '',
   };
 }
 

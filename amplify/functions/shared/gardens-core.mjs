@@ -605,7 +605,19 @@ export function createGardenService({ store, getSpace, getHeadSeq, now, blocklis
     if (!caller || (garden.ownerId !== caller.userId && !isAdmin(caller))) {
       throw codedError('FORBIDDEN', 'only the owner or an admin may unpublish');
     }
+    // Non-public first, children second: a field-only status
+    // transition takes the garden out of browse/search/get
+    // before any snapshot record is deleted, so a mid-delete
+    // failure never leaves a published garden with an
+    // incomplete snapshot guest-visible. The row (with its
+    // token manifest) survives the failure in 'unpublishing',
+    // and a retry re-runs this same sequence to completion;
+    // re-publish preserves the non-public status meanwhile.
     // Public records only; the private space/op log is untouched.
+    const hidden = await store.updateGardenStatus(
+      slug, 'unpublishing', clock().toISOString()
+    );
+    if (!hidden) throw codedError('NOT_FOUND', 'no such garden');
     await store.deleteNotes(slug);
     await store.deleteEdges(slug);
     await store.deleteTokens(JSON.parse(garden.tokenPostingsJson || '[]'));
@@ -706,17 +718,20 @@ export function createGardenService({ store, getSpace, getHeadSeq, now, blocklis
     if (!garden || garden.status !== 'published') {
       throw codedError('NOT_FOUND', 'no such garden');
     }
-    // Distinct-reporter key: signed-in reporters count by account,
-    // guests by IP + client device token, both hashed so raw IPs
-    // and subs never sit in the Report table.
+    // Distinct-reporter key: signed-in reporters count by
+    // account, guests by hashed source IP only, so raw IPs and
+    // subs never sit in the Report table. reporterToken is
+    // accepted for frontend compatibility but is client-supplied
+    // and arbitrary, so it is never part of the identity:
+    // rotating it cannot mint distinct reporters toward the
+    // dedupe, daily limit, or auto-hide threshold. A missing IP
+    // is one shared bucket, never a distinct reporter.
+    void reporterToken;
     let reporterKey;
     if (caller && caller.userId) {
       reporterKey = 'user:' + sha256(caller.userId);
     } else {
-      if (!isString(reporterToken, 200) || reporterToken.length < 8) {
-        throw codedError('BAD_REQUEST', 'reporterToken is required to report signed-out');
-      }
-      reporterKey = 'guest:' + sha256((caller && caller.ip ? caller.ip : '') + '|' + reporterToken);
+      reporterKey = 'guest:' + sha256(caller && caller.ip ? caller.ip : '');
     }
     const at = clock();
     const dayStart = at.toISOString().slice(0, 10) + 'T00:00:00.000Z';

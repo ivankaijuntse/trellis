@@ -486,21 +486,23 @@ async function main() {
       publishArgs({ spaceId: 'space-2', slug: 'quiet-corner', displayName: 'Rin' })
     );
     await assert.rejects(
-      service.reportGarden(GUEST, { slug: 'fermentation-garden', reason: 'spam' }),
-      /reporterToken is required/
-    );
-    await assert.rejects(
       service.reportGarden(GUEST, {
         slug: 'fermentation-garden', reason: 'rude', reporterToken: 'device-token-1',
       }),
       /reason must be/
     );
-    await service.reportGarden(GUEST, {
-      slug: 'fermentation-garden', reason: 'spam', reporterToken: 'device-token-1',
+    // reporterToken is accepted for frontend compatibility but
+    // never required and never identity: a guest report without
+    // one counts by source IP.
+    const counted = await service.reportGarden(GUEST, {
+      slug: 'fermentation-garden', reason: 'spam',
     });
+    assert.strictEqual(counted.reportCount, 1);
+    // Rotating the token does not reset the daily limit either:
+    // the limit keys on the same source-IP reporter.
     await assert.rejects(
       service.reportGarden(GUEST, {
-        slug: 'quiet-corner', reason: 'spam', reporterToken: 'device-token-1',
+        slug: 'quiet-corner', reason: 'spam', reporterToken: 'rotated-token-2',
       }),
       /report limit/
     );
@@ -836,6 +838,89 @@ async function main() {
     assert.strictEqual(store3._gardens.size, 0, 'deleted row is not resurrected');
   });
 
+  await check('guest reporter keys on source IP only: rotating tokens cannot auto-hide, 3 IPs can', async () => {
+    const { service } = makeService();
+    await service.publishGarden(OWNER, publishArgs());
+    const slug = 'fermentation-garden';
+    // One signed-out caller rotating arbitrary reporterTokens
+    // from one IP is one distinct reporter, however many
+    // tokens it mints: no auto-hide.
+    let result;
+    for (const reporterToken of ['token-a', 'token-b', 'token-c', 'token-d']) {
+      result = await service.reportGarden(GUEST, { slug, reason: 'spam', reporterToken });
+      assert.strictEqual(result.reportCount, 1, 'same IP + rotated token dedupes');
+      assert.strictEqual(result.autoHidden, false);
+      assert.strictEqual(result.status, 'published');
+    }
+    assert.strictEqual((await service.browseGardens({})).length, 1, 'still public');
+    // Distinct source IPs are distinct reporters even with the
+    // same token, and the third auto-hides.
+    result = await service.reportGarden(
+      { ...GUEST, ip: '203.0.113.8' },
+      { slug, reason: 'spam', reporterToken: 'token-a' }
+    );
+    assert.strictEqual(result.reportCount, 2);
+    result = await service.reportGarden(
+      { ...GUEST, ip: '203.0.113.9' },
+      { slug, reason: 'spam' }
+    );
+    assert.strictEqual(result.reportCount, 3);
+    assert.strictEqual(result.autoHidden, true);
+    assert.strictEqual(result.status, 'hidden-auto');
+    // Missing IP is one shared bucket, never distinct reporters.
+    const { service: service2 } = makeService();
+    await service2.publishGarden(OWNER, publishArgs());
+    result = await service2.reportGarden(
+      { ...GUEST, ip: '' },
+      { slug, reason: 'spam', reporterToken: 'token-a' }
+    );
+    assert.strictEqual(result.reportCount, 1);
+    result = await service2.reportGarden(
+      { userId: null, emailVerified: false, groups: [] },
+      { slug, reason: 'spam', reporterToken: 'token-b' }
+    );
+    assert.strictEqual(result.reportCount, 1, 'no-IP guests share one bucket');
+    assert.strictEqual(result.autoHidden, false);
+  });
+
+  await check('unpublish goes non-public before deleting children; mid-delete failure retries clean', async () => {
+    const { service, store } = makeService();
+    await service.publishGarden(OWNER, publishArgs());
+    const slug = 'fermentation-garden';
+    // First child delete fails: the garden must already be
+    // non-public, with its snapshot records still present.
+    const deleteNotes = store.deleteNotes.bind(store);
+    let failOnce = true;
+    store.deleteNotes = async (gardenId) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('simulated mid-unpublish failure');
+      }
+      return deleteNotes(gardenId);
+    };
+    await assert.rejects(
+      service.unpublishGarden(OWNER, { slug }),
+      /simulated mid-unpublish failure/
+    );
+    const row = store._gardens.get(slug);
+    assert.strictEqual(row.status, 'unpublishing');
+    assert.strictEqual(row.browseKey, 'hidden');
+    assert.ok(store._notes.has(slug), 'snapshot records not yet deleted');
+    assert.ok(store._tokens.size > 0, 'search postings not yet deleted');
+    // Excluded from every guest path from the first step, even
+    // though browse/search records still exist.
+    assert.deepStrictEqual(await service.browseGardens({}), []);
+    assert.deepStrictEqual(await service.searchGardens({ q: 'fermentation' }), []);
+    await assert.rejects(service.getGarden(GUEST, { slug }), /no such garden/);
+    // A retry after the failure completes the unpublish.
+    const result = await service.unpublishGarden(OWNER, { slug });
+    assert.strictEqual(result.deleted, true);
+    assert.strictEqual(store._gardens.size, 0);
+    assert.strictEqual(store._notes.size, 0);
+    assert.strictEqual(store._tokens.size, 0);
+    await assert.rejects(service.getGarden(GUEST, { slug }), /no such garden/);
+  });
+
   await check('schema pins: guest only on public garden ops, no API key, Admins group', () => {
     const read = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
     const data = read('amplify/data/resource.ts');
@@ -853,6 +938,9 @@ async function main() {
     assert.ok(handler.includes('createGardenService'), 'handler runs the tested core');
     assert.ok(handler.includes('putGardenIfUnchanged'), 'publish put is conditional');
     assert.ok(handler.includes('updateGardenStatus'), 'moderation writes are field-only updates');
+    assert.ok(handler.includes('identity.sourceIp'), 'guest IP is the AppSync-observed sourceIp');
+    assert.ok(!handler.includes("headers['x-forwarded-for']"), 'spoofable forwarded header is never consulted');
+    assert.ok(!handler.includes('X-Forwarded-For'), 'spoofable forwarded header is never consulted');
     assert.ok(!handler.includes('async putGarden('), 'no unconditional full-row garden put');
     assert.ok(!handler.includes('publicApiKey'));
   });
