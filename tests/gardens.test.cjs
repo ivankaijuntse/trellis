@@ -1,12 +1,15 @@
 'use strict';
 /*
- * Gardens frontend suite (board #721): rendering/escaping,
- * publish-form validation, search ranking, and the stub
- * transport rules (slug first-come, report auto-hide, admin
- * hide/restore, unpublish) the live #720 backend must match.
+ * Gardens frontend suite (board #721, live wiring #762):
+ * rendering/escaping, publish-form validation, search ranking,
+ * stub transport rules, #722 snapshot conformance (validated by
+ * garden-import and the backend sanitizeSnapshot), and the live
+ * AppSync transport against a mock fetch (guest SigV4 signing,
+ * signed-in publish, error mapping).
  */
 const assert = require('node:assert');
 const Gardens = require('../public/js/gardens.js');
+const GardenImport = require('../public/js/garden-import.js');
 
 let checks = 0;
 function check(name, fn) {
@@ -68,7 +71,7 @@ async function main() {
     });
     assert.deepStrictEqual(good.errors, []);
     assert.strictEqual(good.form.slug, 'my-garden');
-    assert.deepStrictEqual(good.form.tags, ['nature', 'field notes']);
+    assert.deepStrictEqual(good.form.tags, ['nature', 'field-notes']);
     assert.ok(good.form.licence.includes('provisional'));
   });
 
@@ -87,20 +90,92 @@ async function main() {
     assert.strictEqual(Gardens.searchGardens(gardens, 'zzz').length, 0);
   });
 
-  await check('snapshotFromSpace copies notes/links, no private fields', () => {
+  await check('snapshotFromSpace: #722 shape, no private fields', async () => {
     const form = Gardens.validatePublishForm({
       slug: 'snap-garden', title: 'Snap', displayName: 'Wren',
       licenceAccepted: true,
     }).form;
     const snap = Gardens.snapshotFromSpace({
-      id: 'space-1', name: 'Private name',
-      notes: { n1: { id: 'n1', title: 'A', body: 'B', color: 'leaf' } },
-      links: {},
+      id: 'space-1', name: 'Private name', rootId: 'n1', theme: 'dark',
+      tombstones: { gone: { deletedAt: 1, opId: 'op-1' } },
+      notes: {
+        n1: { id: 'n1', title: 'A', body: 'B', x: 1, y: 2, color: 'leaf',
+          pinned: true, collapsed: false, createdAt: 3, updatedAt: 4 },
+        n2: { id: 'n2', title: 'C', body: 'D', x: 5, y: 6, color: null,
+          pinned: false, collapsed: false, createdAt: 3, updatedAt: 4 },
+      },
+      links: {
+        'opposition:n2:n1': { id: 'opposition:n2:n1', kind: 'opposition',
+          fromId: 'n2', toId: 'n1', tieNote: 't' },
+      },
     }, form);
-    assert.strictEqual(snap.slug, 'snap-garden');
-    assert.strictEqual(snap.notes.length, 1);
+    assert.strictEqual(snap.kind, 'trellis-garden');
+    assert.strictEqual(snap.gardenId, 'snap-garden');
+    assert.strictEqual(Object.keys(snap.notes).length, 2);
+    assert.ok(snap.links['opposition:n1:n2'], 'opposition canonicalized');
+    assert.strictEqual(snap.author.id, null);
     assert.ok(!JSON.stringify(snap).includes('space-1'));
-    assert.ok(Gardens.attributionLine(snap).includes('Wren'));
+    assert.ok(!JSON.stringify(snap).includes('tombstones'));
+    // Conformance both ways: #722 import validates/plants it and
+    // the #720 backend sanitizeSnapshot accepts it.
+    assert.deepStrictEqual(GardenImport.validateSnapshot(snap), []);
+    const core = await import(
+      '../amplify/functions/shared/gardens-core.mjs');
+    const clean = core.sanitizeSnapshot(snap);
+    assert.strictEqual(clean.notes.length, 2);
+    assert.strictEqual(clean.edges[0].id, 'opposition:n1:n2');
+    assert.strictEqual(clean.rootId, 'n1');
+    assert.ok(!JSON.stringify(clean).includes('createdAt'));
+  });
+
+  await check('form/slug conform to backend: reserved, 63 cap, email name', () => {
+    assert.strictEqual(Gardens.isValidSlug('admin'), false);
+    assert.strictEqual(Gardens.isValidSlug('a'.repeat(63)), true);
+    assert.strictEqual(Gardens.isValidSlug('a'.repeat(64)), false);
+    const bad = Gardens.validatePublishForm({
+      slug: 'ok-slug', title: 'T', displayName: 'wren@example.com',
+      licenceAccepted: true,
+    });
+    assert.strictEqual(bad.errors.length, 1);
+    assert.match(bad.errors[0], /email/);
+  });
+
+  await check('normalizeGarden: backend statuses + ISO publishedAt', () => {
+    const g = Gardens.normalizeGarden({
+      slug: 'ok-garden', title: 'T', displayName: 'Wren',
+      status: 'hidden-auto', publishedAt: '2026-12-28T00:00:00.000Z',
+      ownerId: 'sub-123', spaceId: 'space-9', reportCount: 3,
+      rootId: 'n1',
+      notes: [{ id: 'n1', title: 'A', body: 'B', x: 7, y: 8 }],
+      edges: [],
+    });
+    assert.strictEqual(g.status, 'hidden');
+    assert.strictEqual(g.rawStatus, 'hidden-auto');
+    assert.strictEqual(g.publishedAt, Date.parse('2026-12-28T00:00:00.000Z'));
+    assert.strictEqual(g.ownerId, undefined);
+    assert.strictEqual(g.spaceId, undefined);
+    assert.strictEqual(g.rootId, 'n1');
+    assert.strictEqual(g.notes[0].x, 7);
+  });
+
+  await check('gardenToSnapshot plants via #722 plantCopy', () => {
+    const g = Gardens.normalizeGarden({
+      slug: 'plant-me', title: 'Plant Me', blurb: 'b', tags: ['x'],
+      displayName: 'Wren', status: 'published', rootId: 'n1',
+      notes: [
+        { id: 'n1', title: 'Root', body: '', x: 0, y: 0 },
+        { id: 'n2', title: 'Leaf', body: '', x: 9, y: 9 },
+      ],
+      edges: [{ kind: 'branch', fromId: 'n1', toId: 'n2', tieNote: '' }],
+    });
+    const snap = Gardens.gardenToSnapshot(g);
+    assert.deepStrictEqual(GardenImport.validateSnapshot(snap), []);
+    const planted = GardenImport.plantCopy(snap, {});
+    assert.strictEqual(planted.ok, true);
+    assert.strictEqual(Object.keys(planted.space.notes).length, 3,
+      'two notes + attribution note');
+    assert.ok(planted.attribution.includes('Wren'));
+    assert.ok(!planted.space.notes.n1, 'ids remapped');
   });
 
   const stub = Gardens.createStubTransport();
@@ -118,10 +193,19 @@ async function main() {
       slug: 'new-garden', title: 'New', blurb: '', tags: [],
       displayName: 'Wren', licenceAccepted: true,
     };
-    const published = await stub.publish(form, { notes: [], edges: [] });
+    const snap = Gardens.snapshotFromSpace({
+      id: 'space-2', rootId: 'n1',
+      notes: { n1: { id: 'n1', title: 'A', body: 'B', x: 0, y: 0 } },
+      links: {},
+    }, Gardens.validatePublishForm(form).form);
+    const published = await stub.publish(form, snap, 'space-2');
     assert.strictEqual(published.status, 'published');
+    assert.strictEqual(published.notes.length, 1);
     await assert.rejects(
-      stub.publish(form, { notes: [], edges: [] }), /already taken/);
+      stub.publish(form, snap, 'space-2'), /already taken/);
+    await assert.rejects(
+      stub.publish({ ...form, slug: 'empty-garden' },
+        { notes: {}, links: {} }, 'space-2'), /no notes/);
     await stub.unpublish('new-garden');
     assert.strictEqual(await stub.get('new-garden'), null);
     await assert.rejects(stub.unpublish('new-garden'), /No such garden/);
@@ -153,6 +237,268 @@ async function main() {
     const again = await stub.get('tidepool-notes');
     assert.strictEqual(again.title, 'Tidepool Notes');
     assert.notStrictEqual(again.notes[0].title, 'mutated');
+  });
+
+  /* ---- live transport (board #762) against a mock fetch ---- */
+
+  const outputs = {
+    auth: {
+      aws_region: 'us-east-2',
+      user_pool_id: 'us-east-2_Example',
+      user_pool_client_id: 'client123456',
+      identity_pool_id: 'us-east-2:11111111-2222-3333-4444-555555555555',
+    },
+    data: {
+      url: 'https://example.appsync-api.us-east-2.amazonaws.com/graphql',
+      aws_region: 'us-east-2',
+    },
+  };
+
+  function mockFetch(handler) {
+    const calls = [];
+    const fetchImpl = (url, init) => {
+      calls.push({ url, init });
+      const result = handler(url, init, calls);
+      return Promise.resolve({
+        ok: result.status >= 200 && result.status < 300,
+        status: result.status,
+        json: () => Promise.resolve(result.body),
+      });
+    };
+    fetchImpl.calls = calls;
+    return fetchImpl;
+  }
+
+  const summary = {
+    id: 'tidepool-notes', slug: 'tidepool-notes', title: 'Tidepool Notes',
+    blurb: 'b', tags: ['nature'], displayName: 'Wren', rootId: 'n1',
+    noteCount: 1, edgeCount: 0, publishedSeq: 4,
+    publishedAt: '2026-12-28T00:00:00.000Z',
+    updatedAt: '2026-12-28T00:00:00.000Z', status: 'published',
+  };
+
+  await check('parseGardenOutputs validates config, rejects junk', () => {
+    const config = Gardens.parseGardenOutputs(outputs);
+    assert.strictEqual(config.region, 'us-east-2');
+    assert.strictEqual(config.identityPoolId, outputs.auth.identity_pool_id);
+    assert.strictEqual(Gardens.parseGardenOutputs(null), null);
+    assert.strictEqual(Gardens.parseGardenOutputs({ data: {} }), null);
+    assert.strictEqual(Gardens.parseGardenOutputs({
+      auth: { aws_region: 'us-east-2', identity_pool_id: 'eu-west-1:x' },
+      data: { url: 'https://x.example/graphql' },
+    }), null, 'identity pool region must match');
+  });
+
+  await check('live: signed-out browse signs guest IAM request', async () => {
+    const fetchImpl = mockFetch((url, init) => {
+      if (url.includes('cognito-identity')) {
+        const target = init.headers['X-Amz-Target'];
+        if (target.endsWith('GetId')) {
+          assert.deepStrictEqual(JSON.parse(init.body), {
+            IdentityPoolId: outputs.auth.identity_pool_id,
+          });
+          return { status: 200, body: { IdentityId: 'us-east-2:guest-1' } };
+        }
+        return {
+          status: 200,
+          body: {
+            IdentityId: 'us-east-2:guest-1',
+            Credentials: {
+              AccessKeyId: 'AKIDEXAMPLE', SecretKey: 'secret',
+              SessionToken: 'token-1',
+              Expiration: Math.floor(Date.now() / 1000) + 3600,
+            },
+          },
+        };
+      }
+      return { status: 200, body: { data: { browseGardens: [summary] } } };
+    });
+    const live = Gardens.createLiveTransport({
+      config: Gardens.parseGardenOutputs(outputs),
+      fetch: fetchImpl,
+      getIdToken: () => Promise.resolve(null),
+      now: () => new Date('2026-12-28T03:30:00Z'),
+    });
+    const gardens = await live.list();
+    assert.strictEqual(gardens[0].slug, 'tidepool-notes');
+    assert.strictEqual(fetchImpl.calls.length, 3, 'GetId, credentials, GraphQL');
+    const gql = fetchImpl.calls[2];
+    assert.match(gql.init.headers.Authorization,
+      /^AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE\/20261228\/us-east-2\/appsync\/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token, Signature=[0-9a-f]{64}$/);
+    assert.strictEqual(gql.init.headers['X-Amz-Security-Token'], 'token-1');
+    assert.strictEqual(gql.init.headers['X-Amz-Date'], '20261228T033000Z');
+    // Second call reuses cached guest credentials.
+    await live.list();
+    assert.strictEqual(fetchImpl.calls.length, 4);
+  });
+
+  await check('live: search keeps server order, get parses AWSJSON', async () => {
+    const fetchImpl = mockFetch((url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.query.includes('searchGardens')) {
+        return {
+          status: 200,
+          body: {
+            data: {
+              searchGardens: [
+                { garden: { ...summary, slug: 'b-garden', title: 'B' },
+                  score: 9, matchedNoteIds: ['n1'] },
+                { garden: { ...summary, slug: 'a-garden', title: 'A' },
+                  score: 3, matchedNoteIds: [] },
+              ],
+            },
+          },
+        };
+      }
+      return {
+        status: 200,
+        body: {
+          data: {
+            getGarden: {
+              garden: summary,
+              notes: [JSON.stringify(
+                { id: 'n1', title: 'Low tide', body: 'x', x: 1, y: 2 })],
+              edges: [],
+            },
+          },
+        },
+      };
+    });
+    const live = Gardens.createLiveTransport({
+      config: Gardens.parseGardenOutputs(outputs),
+      fetch: fetchImpl,
+      getIdToken: () => Promise.resolve('id-token-1'),
+    });
+    const found = await live.search('tide');
+    assert.deepStrictEqual(found.map((g) => g.slug), ['b-garden', 'a-garden']);
+    assert.strictEqual(
+      fetchImpl.calls[0].init.headers.Authorization, 'id-token-1');
+    const page = await live.get('tidepool-notes');
+    assert.strictEqual(page.notes[0].title, 'Low tide');
+    assert.strictEqual(page.rootId, 'n1');
+  });
+
+  await check('live: get hidden/missing is null, other errors throw', async () => {
+    const notFound = Gardens.createLiveTransport({
+      config: Gardens.parseGardenOutputs(outputs),
+      fetch: mockFetch(() => ({
+        status: 200,
+        body: { errors: [{ errorType: 'NOT_FOUND', message: 'no such garden' }] },
+      })),
+      getIdToken: () => Promise.resolve('id-token-1'),
+    });
+    assert.strictEqual(await notFound.get('gone-garden'), null);
+    const broken = Gardens.createLiveTransport({
+      config: Gardens.parseGardenOutputs(outputs),
+      fetch: mockFetch(() => ({
+        status: 500,
+        body: { errors: [{ errorType: 'Internal', message: 'boom' }] },
+      })),
+      getIdToken: () => Promise.resolve('id-token-1'),
+    });
+    await assert.rejects(broken.get('tidepool-notes'), /boom/);
+  });
+
+  await check('live: publish sends spaceId + AWSJSON snapshot, needs sign-in', async () => {
+    const form = {
+      slug: 'new-garden', title: 'New', blurb: '', tags: ['x'],
+      displayName: 'Wren', licenceAccepted: true,
+    };
+    const snap = Gardens.snapshotFromSpace({
+      id: 'space-9', rootId: 'n1',
+      notes: { n1: { id: 'n1', title: 'A', body: 'B', x: 0, y: 0 } },
+      links: {},
+    }, Gardens.validatePublishForm(form).form);
+    const fetchImpl = mockFetch(() => ({
+      status: 200,
+      body: { data: { publishGarden: { ...summary, slug: 'new-garden' } } },
+    }));
+    const live = Gardens.createLiveTransport({
+      config: Gardens.parseGardenOutputs(outputs),
+      fetch: fetchImpl,
+      getIdToken: () => Promise.resolve('id-token-1'),
+    });
+    const published = await live.publish(form, snap, 'space-9');
+    assert.strictEqual(published.slug, 'new-garden');
+    const vars = JSON.parse(fetchImpl.calls[0].init.body).variables;
+    assert.strictEqual(vars.spaceId, 'space-9');
+    assert.strictEqual(typeof vars.snapshot, 'string', 'AWSJSON string');
+    assert.strictEqual(JSON.parse(vars.snapshot).gardenId, 'new-garden');
+
+    const signedOut = Gardens.createLiveTransport({
+      config: Gardens.parseGardenOutputs(outputs),
+      fetch: fetchImpl,
+      getIdToken: () => Promise.resolve(null),
+    });
+    await assert.rejects(
+      signedOut.publish(form, snap, 'space-9'), /Sign in/);
+    assert.strictEqual(fetchImpl.calls.length, 1, 'no request sent signed-out');
+    await assert.rejects(live.publish(form, snap, null), /Choose a space/);
+    const longSnap = Gardens.snapshotFromSpace({
+      id: 'space-9', rootId: 'n1',
+      notes: { n1: { id: 'n1', title: 'Long', body: 'x'.repeat(20001),
+        x: 0, y: 0 } },
+      links: {},
+    }, Gardens.validatePublishForm(form).form);
+    await assert.rejects(live.publish(form, longSnap, 'space-9'),
+      /publish limit/);
+  });
+
+  await check('live: report maps hidden-auto, admin drops owner fields', async () => {
+    const fetchImpl = mockFetch((url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.query.includes('reportGarden')) {
+        assert.strictEqual(body.variables.reason, 'other');
+        return {
+          status: 200,
+          body: {
+            data: {
+              reportGarden: {
+                slug: 'tidepool-notes', status: 'hidden-auto',
+                reportCount: 3, autoHidden: true,
+              },
+            },
+          },
+        };
+      }
+      return {
+        status: 200,
+        body: {
+          data: {
+            adminListGardens: [{
+              ...summary, status: 'hidden-admin',
+              spaceId: 'space-9', ownerId: 'sub-123', reportCount: 3,
+            }],
+          },
+        },
+      };
+    });
+    const live = Gardens.createLiveTransport({
+      config: Gardens.parseGardenOutputs(outputs),
+      fetch: fetchImpl,
+      getIdToken: () => Promise.resolve('id-token-1'),
+    });
+    const reported = await live.report('tidepool-notes', 'reporter-1');
+    assert.strictEqual(reported.status, 'hidden');
+    assert.strictEqual(reported.rawStatus, 'hidden-auto');
+    const admin = await live.adminList();
+    assert.strictEqual(admin[0].status, 'hidden');
+    assert.strictEqual(admin[0].rawStatus, 'hidden-admin');
+    assert.strictEqual(admin[0].ownerId, undefined);
+    assert.strictEqual(admin[0].spaceId, undefined);
+    assert.strictEqual(admin[0].reportCount, 3);
+  });
+
+  await check('detectTransport: live with outputs, stub without', async () => {
+    const live = await Gardens.detectTransport({
+      fetch: mockFetch(() => ({ status: 200, body: outputs })),
+      getIdToken: () => Promise.resolve(null),
+    });
+    assert.strictEqual(live.live, true);
+    const stub = await Gardens.detectTransport({
+      fetch: mockFetch(() => ({ status: 404, body: {} })),
+    });
+    assert.strictEqual(stub.stub, true);
   });
 
   console.log(checks + ' checks passed');

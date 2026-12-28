@@ -40,7 +40,10 @@ node tests/run-all.cjs
 Below the app shell, the public gardens section
 (`public/js/gardens.js`) offers signed-out browse/search,
 read-only garden pages, publish/unpublish, plant-a-copy,
-reporting and admin hide/restore. Until the gardens backend
-transport is wired up it runs against a clearly labelled local
-demo stub and nothing leaves the device. See `NOTES.md`
-(board #721) for the transport contract.
+reporting and admin hide/restore. With a deployed
+`amplify_outputs.json` it talks to the live gardens backend
+(guest browse/search/report via identity-pool signing,
+publish/admin with your signed-in session); without one it
+runs against a clearly labelled local demo stub and nothing
+leaves the device. See `NOTES.md` (boards #720/#721/#722) for
+the backend, UI and snapshot contracts.

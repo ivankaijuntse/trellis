@@ -721,3 +721,46 @@ content edits ship as a PR here, then the publish step re-runs.
   legal terms before live publish. Tests:
   `tests/gardens.test.cjs` (escaping, whitelist, validation,
   search ranking/hidden exclusion, stub rules).
+- 2026-12-28 (board #762, gardens frontend rebase+wire): PR #11
+  merged onto main `4b8554e` (gardens backend PR #12; merge
+  commit, no force-push) and the stub transport wired to the
+  real contract in `public/js/gardens.js` only (lane I files +
+  `garden-import.js` script tag in `index.html`; garden-seeds
+  stays deploy data, not loaded by the UI).
+  `createLiveTransport` calls browse/search/get/report as guest
+  (identity-pool IAM: Cognito Identity GetId/
+  GetCredentialsForIdentity + SigV4-signed AppSync POST, cached
+  credentials) or with the Cognito ID token when signed in, and
+  publish/unpublish/myGardens/admin* signed-in only (fresh
+  `TrellisBackend.createCognitoAuth` per call so a sign-in after
+  mount is seen; same localStorage session). Config is parsed
+  from `amplify_outputs.json` (`parseGardenOutputs`, identity
+  pool id included); missing/malformed config falls back to the
+  labelled demo stub, and `window.TrellisGardensTransport` still
+  overrides. Snapshot helpers conform to #722:
+  `snapshotFromSpace` emits the trellis-garden snapshot
+  (notes/links maps, canonical opposition ids, author.id null),
+  publish sends it as the AWSJSON `snapshot` argument with the
+  space id, and plant-a-copy converts the fetched garden via
+  `gardenToSnapshot` into `TrellisGardenImport.plantCopy`
+  (attribution note included), with the local-copy fallback
+  kept. Frontend validation mirrors gardens-core (slug 3-63 +
+  reserved names, tag slugification, email/URL display names
+  refused, 20k note-body publish cap pre-checked);
+  `normalizeGarden` maps hidden-auto/hidden-admin to hidden
+  (exact value in `rawStatus` for admin), parses ISO
+  publishedAt, and still drops ownerId/spaceId from admin/my
+  projections before rendering. Search results keep server
+  ranking (no client re-filter). Licence wording remains
+  PROVISIONAL pending owner confirmation; the backend does not
+  store/return a licence field, so live garden pages show no
+  licence line until that is settled. Tests:
+  `tests/gardens.test.cjs` 21 checks (mock-fetch live transport:
+  guest SigV4 shape + credential caching, search order, AWSJSON
+  get, NOT_FOUND->null, publish variables/sign-in gate, report/
+  admin mapping, detect live-vs-stub; snapshot validated by
+  both garden-import and backend sanitizeSnapshot); full
+  `node tests/run-all.cjs` 10/10 suites. Owner deploy verify
+  (amplify/README step 6) still owed: signed-out browse/search/
+  open/plant/report and admin restore against the real backend
+  cannot be exercised from here (no deploy/AWS access).

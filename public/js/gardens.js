@@ -9,17 +9,22 @@
  * or owner id (normalizeGarden whitelists fields and drops the
  * rest, so even a leaky backend response cannot render them).
  *
- * Transport: the gardens backend (board #720) is a parallel lane.
- * This file talks to a small adapter interface —
- *   list() search(query) get(slug) publish(form, snapshot)
- *   unpublish(slug) report(slug, reporterKey)
- *   adminList() adminHide(slug) adminRestore(slug)
- * taken from window.TrellisGardensTransport when the backend lane
- * provides one. Until then it uses a clearly labelled in-memory
- * stub with demo gardens: nothing leaves the device and the UI
- * says so. Plant-a-copy prefers window.TrellisGardenImport
- * (board #722) when present and otherwise falls back to a local
- * copy into IndexedDB storage.
+ * Transport: wired to the merged gardens backend (board #720,
+ * PR #12) by createLiveTransport below — AppSync operations
+ * browseGardens/searchGardens/getGarden/reportGarden for guests
+ * (identity-pool IAM, SigV4-signed; there is no API key) and
+ * publishGarden/unpublishGarden/myGardens/admin* for signed-in
+ * users (Cognito ID token, same session backend.js maintains).
+ * Runtime config comes from amplify_outputs.json beside
+ * index.html; when it is missing or malformed the UI falls back
+ * to a clearly labelled in-memory stub with demo gardens and
+ * nothing leaves the device. window.TrellisGardensTransport, when
+ * set, still overrides both (tests/deploy experiments).
+ * Snapshots follow the board #722 contract
+ * (public/js/garden-import.js): snapshotFromSpace builds that
+ * shape, plant-a-copy converts a fetched garden back into it and
+ * plants via TrellisGardenImport.plantCopy, falling back to a
+ * local IndexedDB copy when the import lane is absent.
  *
  * Rendering safety: garden content is untrusted. Everything is
  * rendered with textContent (no innerHTML anywhere in this
@@ -47,6 +52,14 @@
   var MAX_NOTE_TITLE = 1000;
   var MAX_NOTE_BODY = 100000;
   var REPORT_AUTO_HIDE = 3;
+  // Backend caps that differ from the rendering caps above
+  // (gardens-core.mjs): publish rejects note bodies over 20k.
+  var MAX_PUBLISH_NOTE_BODY = 20000;
+  var RESERVED_SLUGS = {
+    admin: 1, api: 1, browse: 1, search: 1, garden: 1, gardens: 1,
+    trellis: 1, support: 1, www: 1, new: 1, edit: 1, login: 1,
+    signup: 1, help: 1, about: 1,
+  };
   // Provisional only: the licence wording is flagged for the
   // owner in the publish form and PR; do not treat this as a
   // settled legal choice.
@@ -66,10 +79,12 @@
       .replace(/'/g, '&#39;');
   }
 
+  // Mirrors gardens-core validateSlug: 3-63 chars, single
+  // hyphens, reserved names refused.
   function isValidSlug(slug) {
     return typeof slug === 'string' &&
-      /^[a-z0-9][a-z0-9-]{2,63}$/.test(slug) &&
-      slug.indexOf('--') === -1 && slug.slice(-1) !== '-';
+      /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(slug) &&
+      slug.indexOf('--') === -1 && !RESERVED_SLUGS[slug];
   }
 
   function parseTags(raw) {
@@ -77,7 +92,12 @@
     var seen = Object.create(null);
     var tags = [];
     list.forEach(function (item) {
-      var tag = text(String(item || '').trim().toLowerCase(), MAX_TAG);
+      // Backend tags are [a-z0-9][a-z0-9-]{0,31}; slugify user
+      // input ("Field Notes" -> "field-notes") instead of
+      // sending a tag publish would reject.
+      var tag = text(String(item || '').trim().toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, ''), MAX_TAG)
+        .replace(/-+$/, '');
       if (tag && !seen[tag] && tags.length < MAX_TAGS) {
         seen[tag] = true;
         tags.push(tag);
@@ -101,6 +121,10 @@
           title: text(n.title, MAX_NOTE_TITLE),
           body: text(n.body, MAX_NOTE_BODY),
           color: typeof n.color === 'string' ? n.color : null,
+          x: typeof n.x === 'number' && isFinite(n.x) ? n.x : null,
+          y: typeof n.y === 'number' && isFinite(n.y) ? n.y : null,
+          pinned: n.pinned === true,
+          collapsed: n.collapsed === true,
         };
       });
     var noteIds = Object.create(null);
@@ -123,10 +147,22 @@
       tags: parseTags(raw.tags),
       displayName: text(raw.displayName, MAX_DISPLAY_NAME) || 'Anonymous gardener',
       licence: text(raw.licence, MAX_TITLE),
-      status: raw.status === 'hidden' ? 'hidden' : 'published',
+      // Backend statuses: published | hidden-auto | hidden-admin
+      // (transitional publishing/unpublishing never guest-visible;
+      // treat anything not published as hidden). rawStatus keeps
+      // the exact value for the admin page.
+      status: raw.status === 'published' || raw.status == null
+        ? 'published' : 'hidden',
+      rawStatus: typeof raw.status === 'string' ? raw.status : 'published',
+      rootId: typeof raw.rootId === 'string' && noteIds[raw.rootId]
+        ? raw.rootId : null,
       notes: notes,
       edges: edges,
-      publishedAt: typeof raw.publishedAt === 'number' ? raw.publishedAt : null,
+      // Backend publishedAt is an ISO string; stub/demo use ms.
+      publishedAt: typeof raw.publishedAt === 'number'
+        ? raw.publishedAt
+        : (typeof raw.publishedAt === 'string'
+          ? (Date.parse(raw.publishedAt) || null) : null),
       reportCount: typeof raw.reportCount === 'number' ? raw.reportCount : 0,
     };
   }
@@ -145,11 +181,15 @@
       licenceAccepted: !!(input && input.licenceAccepted),
     };
     if (!isValidSlug(form.slug)) {
-      errors.push('Slug must be 3-64 chars: lowercase letters, digits, single hyphens.');
+      errors.push('Slug must be 3-63 chars: lowercase letters, digits, single hyphens, not a reserved name.');
     }
     if (!form.title) errors.push('Title is required.');
     if (!form.displayName) {
       errors.push('Display name is required (shown publicly instead of your email).');
+    } else if (form.displayName.indexOf('@') !== -1 ||
+        /https?:\/\//i.test(form.displayName)) {
+      // Backend refuses email/URL display names (board #617).
+      errors.push('Display name must not be an email address or URL.');
     }
     if (!form.licenceAccepted) {
       errors.push('Please accept the licence/attribution terms to publish.');
@@ -205,27 +245,570 @@
     return [{ text: String(value == null ? '' : value), href: null }];
   }
 
+  // Board #722 snapshot shape (garden-import.js contract), which
+  // is also what publishGarden's sanitizeSnapshot accepts:
+  // notes/links as maps of contract-v1 records. Tombstones and
+  // private space fields never copy out; author.id stays null so
+  // no account id rides along (the backend stamps ownership from
+  // the token and strips it from every public projection).
   function snapshotFromSpace(space, form) {
-    var notes = Object.keys((space && space.notes) || {}).map(function (id) {
+    var notes = Object.create(null);
+    Object.keys((space && space.notes) || {}).forEach(function (id) {
       var n = space.notes[id];
-      return { id: n.id, title: n.title, body: n.body, color: n.color || null };
+      notes[id] = {
+        id: n.id, title: n.title, body: n.body,
+        x: typeof n.x === 'number' ? n.x : 0,
+        y: typeof n.y === 'number' ? n.y : 0,
+        color: n.color || null,
+        pinned: n.pinned === true, collapsed: n.collapsed === true,
+        createdAt: typeof n.createdAt === 'number' ? n.createdAt : 0,
+        updatedAt: typeof n.updatedAt === 'number' ? n.updatedAt : 0,
+      };
     });
-    var edges = Object.keys((space && space.links) || {}).map(function (id) {
+    var links = Object.create(null);
+    Object.keys((space && space.links) || {}).forEach(function (id) {
       var l = space.links[id];
-      return { kind: l.kind, fromId: l.fromId, toId: l.toId, tieNote: l.tieNote || '' };
+      if (!notes[l.fromId] || !notes[l.toId]) return;
+      var fromId = l.fromId;
+      var toId = l.toId;
+      if (l.kind === 'opposition' && fromId > toId) {
+        fromId = l.toId; toId = l.fromId;
+      }
+      var linkId = l.kind + ':' + fromId + ':' + toId;
+      links[linkId] = {
+        id: linkId, kind: l.kind, fromId: fromId, toId: toId,
+        tieNote: l.tieNote || '',
+      };
     });
-    return normalizeGarden({
-      slug: form.slug, title: form.title, blurb: form.blurb,
-      tags: form.tags, displayName: form.displayName,
-      licence: form.licence, status: 'published',
-      notes: notes, edges: edges, publishedAt: Date.now(),
+    var snapshot = {
+      v: 1, kind: 'trellis-garden',
+      gardenId: form.slug,
+      title: form.title, description: form.blurb,
+      tags: form.tags.slice(),
+      author: { id: null, displayName: form.displayName },
+      attribution: null, publishedAt: null,
+      rootId: space && notes[space.rootId] ? space.rootId : null,
+      theme: space && (space.theme === 'light' || space.theme === 'dark')
+        ? space.theme : null,
+      notes: notes, links: links,
+    };
+    snapshot.attribution = attributionLine({
+      title: form.title, slug: form.slug,
+      displayName: form.displayName, licence: form.licence,
+    }).slice(0, 500);
+    return snapshot;
+  }
+
+  // Inverse for plant-a-copy: a normalized fetched garden back
+  // into the #722 snapshot shape plantCopy validates. Positions
+  // the backend stored are kept; missing ones get a grid.
+  function gardenToSnapshot(garden) {
+    var notes = Object.create(null);
+    (garden.notes || []).forEach(function (n, i) {
+      notes[n.id] = {
+        id: n.id, title: n.title, body: n.body,
+        x: typeof n.x === 'number' ? n.x : 40 + (i % 3) * 250,
+        y: typeof n.y === 'number' ? n.y : 40 + Math.floor(i / 3) * 190,
+        color: n.color || null,
+        pinned: n.pinned === true, collapsed: n.collapsed === true,
+      };
     });
+    var links = Object.create(null);
+    (garden.edges || []).forEach(function (e) {
+      var fromId = e.fromId;
+      var toId = e.toId;
+      if (e.kind === 'opposition' && fromId > toId) {
+        fromId = e.toId; toId = e.fromId;
+      }
+      var linkId = e.kind + ':' + fromId + ':' + toId;
+      links[linkId] = {
+        id: linkId, kind: e.kind, fromId: fromId, toId: toId,
+        tieNote: e.tieNote || '',
+      };
+    });
+    return {
+      v: 1, kind: 'trellis-garden',
+      gardenId: garden.slug,
+      title: garden.title, description: garden.blurb || '',
+      tags: (garden.tags || []).slice(),
+      author: { id: null, displayName: garden.displayName },
+      attribution: attributionLine(garden).slice(0, 500),
+      publishedAt: garden.publishedAt || null,
+      rootId: garden.rootId && notes[garden.rootId] ? garden.rootId : null,
+      theme: null,
+      notes: notes, links: links,
+    };
+  }
+
+  // Publish-side caps the backend enforces, checked before the
+  // round trip so the form can say which note is too long.
+  function publishSnapshotProblems(snapshot) {
+    var problems = [];
+    var notes = snapshot && snapshot.notes
+      ? Object.keys(snapshot.notes).map(function (id) {
+          return snapshot.notes[id];
+        })
+      : [];
+    if (!notes.length) problems.push('This space has no notes to publish.');
+    if (notes.length > MAX_NOTES) {
+      problems.push('A garden holds at most ' + MAX_NOTES + ' notes.');
+    }
+    notes.forEach(function (n) {
+      if (typeof n.body === 'string' &&
+          n.body.length > MAX_PUBLISH_NOTE_BODY) {
+        problems.push('Note "' + (n.title || 'Untitled') +
+          '" is over the ' + MAX_PUBLISH_NOTE_BODY +
+          '-character publish limit.');
+      }
+    });
+    return problems;
   }
 
   function attributionLine(garden) {
     return 'Planted from the public garden "' + garden.title +
       '" (' + garden.slug + ') by ' + garden.displayName +
       (garden.licence ? ' · ' + garden.licence : '');
+  }
+
+  /* ---------- live transport (board #720 backend, #762 wiring) ---------- */
+
+  var SUMMARY_FIELDS =
+    'id slug title blurb tags displayName rootId noteCount ' +
+    'edgeCount publishedSeq publishedAt updatedAt status';
+  var ADMIN_FIELDS = SUMMARY_FIELDS + ' spaceId ownerId reportCount';
+
+  // Validate the amplify_outputs.json subset gardens needs.
+  // Returns null (=> labelled stub) for anything malformed rather
+  // than guessing at endpoints, mirroring backend.js parseOutputs.
+  function parseGardenOutputs(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    var auth = raw.auth || {};
+    var data = raw.data || {};
+    var region = auth.aws_region || data.aws_region;
+    var graphqlUrl = data.url;
+    if (typeof region !== 'string' || !/^[a-z]{2}-[a-z]+-\d+$/.test(region)) {
+      return null;
+    }
+    if (typeof graphqlUrl !== 'string' || !/^https:\/\//.test(graphqlUrl)) {
+      return null;
+    }
+    var identityPoolId = auth.identity_pool_id;
+    if (identityPoolId != null &&
+        (typeof identityPoolId !== 'string' ||
+         identityPoolId.indexOf(region + ':') !== 0)) {
+      return null;
+    }
+    return {
+      region: region,
+      graphqlUrl: graphqlUrl,
+      identityPoolId: identityPoolId || null,
+      userPoolId: typeof auth.user_pool_id === 'string'
+        ? auth.user_pool_id : null,
+      clientId: typeof auth.user_pool_client_id === 'string'
+        ? auth.user_pool_client_id : null,
+    };
+  }
+
+  function defaultFetch() {
+    return typeof fetch !== 'undefined' ? fetch : null;
+  }
+
+  function codedError(code, message) {
+    var err = new Error(message);
+    err.code = code;
+    return err;
+  }
+
+  /* SigV4 signing for guest (identity-pool IAM) AppSync calls.
+   * AppSync guest auth is IAM: requests carry an Authorization
+   * header signed with temporary credentials from the identity
+   * pool's unauthenticated role, whose policy allows exactly the
+   * four guest garden fields. WebCrypto only, no packages. */
+  function sha256Hex(cryptoImpl, textValue) {
+    return cryptoImpl.subtle.digest(
+      'SHA-256', new TextEncoder().encode(textValue)
+    ).then(function (buf) {
+      return Array.prototype.map.call(new Uint8Array(buf), function (b) {
+        return ('0' + b.toString(16)).slice(-2);
+      }).join('');
+    });
+  }
+
+  function hmac(cryptoImpl, keyBytes, textValue) {
+    return cryptoImpl.subtle.importKey(
+      'raw', keyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']
+    ).then(function (key) {
+      return cryptoImpl.subtle.sign(
+        'HMAC', key, new TextEncoder().encode(textValue)
+      );
+    }).then(function (sig) { return new Uint8Array(sig); });
+  }
+
+  function hexOf(bytes) {
+    return Array.prototype.map.call(bytes, function (b) {
+      return ('0' + b.toString(16)).slice(-2);
+    }).join('');
+  }
+
+  // Returns the headers to send (including Authorization).
+  // options: { url, body, credentials {accessKeyId, secretKey,
+  // sessionToken}, region, service, now, cryptoImpl }
+  function signRequest(options) {
+    var cryptoImpl = options.cryptoImpl ||
+      (typeof crypto !== 'undefined' ? crypto : null);
+    if (!cryptoImpl || !cryptoImpl.subtle) {
+      return Promise.reject(codedError(
+        'NO_CRYPTO', 'WebCrypto is unavailable for guest signing.'));
+    }
+    var url = new URL(options.url);
+    var now = options.now ? options.now() : new Date();
+    var amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
+    var dateStamp = amzDate.slice(0, 8);
+    var service = options.service || 'appsync';
+    var headers = {
+      'content-type': 'application/json',
+      host: url.host,
+      'x-amz-date': amzDate,
+    };
+    if (options.credentials.sessionToken) {
+      headers['x-amz-security-token'] = options.credentials.sessionToken;
+    }
+    var signedNames = Object.keys(headers).sort();
+    var canonicalHeaders = signedNames.map(function (name) {
+      return name + ':' + headers[name].trim() + '\n';
+    }).join('');
+    var signedHeaders = signedNames.join(';');
+    return sha256Hex(cryptoImpl, options.body).then(function (payloadHash) {
+      var canonicalRequest = [
+        'POST', url.pathname || '/', url.search ? url.search.slice(1) : '',
+        canonicalHeaders, signedHeaders, payloadHash,
+      ].join('\n');
+      return sha256Hex(cryptoImpl, canonicalRequest).then(function (hash) {
+        var scope = dateStamp + '/' + options.region + '/' + service +
+          '/aws4_request';
+        var stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, hash].join('\n');
+        var kDate;
+        return hmac(
+          cryptoImpl,
+          new TextEncoder().encode('AWS4' + options.credentials.secretKey),
+          dateStamp
+        ).then(function (k) {
+          kDate = k;
+          return hmac(cryptoImpl, kDate, options.region);
+        }).then(function (kRegion) {
+          return hmac(cryptoImpl, kRegion, service);
+        }).then(function (kService) {
+          return hmac(cryptoImpl, kService, 'aws4_request');
+        }).then(function (kSigning) {
+          return hmac(cryptoImpl, kSigning, stringToSign);
+        }).then(function (signature) {
+          var out = {
+            'Content-Type': 'application/json',
+            'X-Amz-Date': amzDate,
+            Authorization: 'AWS4-HMAC-SHA256 Credential=' +
+              options.credentials.accessKeyId + '/' + scope +
+              ', SignedHeaders=' + signedHeaders +
+              ', Signature=' + hexOf(signature),
+          };
+          if (options.credentials.sessionToken) {
+            out['X-Amz-Security-Token'] = options.credentials.sessionToken;
+          }
+          return out;
+        });
+      });
+    });
+  }
+
+  // options: { config (parseGardenOutputs result), fetch?,
+  //   getIdToken? () -> Promise<string|null>, now?, cryptoImpl? }
+  // Without getIdToken, the browser path builds a fresh
+  // TrellisBackend Cognito auth per call so a sign-in that
+  // happened after mount (app.js owns the form, same localStorage
+  // session) is picked up instead of a stale signed-out snapshot.
+  function createLiveTransport(options) {
+    options = options || {};
+    var config = options.config;
+    if (!config || !config.graphqlUrl || !config.region) {
+      throw codedError('BAD_CONFIG', 'createLiveTransport needs config');
+    }
+    var doFetch = options.fetch || defaultFetch();
+    if (!doFetch) throw codedError('NO_FETCH', 'fetch is unavailable');
+    var guestCredentials = null;
+
+    function getIdToken() {
+      if (options.getIdToken) {
+        return Promise.resolve().then(options.getIdToken)
+          .catch(function () { return null; });
+      }
+      var Backend = typeof window !== 'undefined' && window.TrellisBackend;
+      if (!Backend || !config.userPoolId || !config.clientId) {
+        return Promise.resolve(null);
+      }
+      var auth = Backend.createCognitoAuth({ config: config, fetch: doFetch });
+      return auth.getIdToken().catch(function () { return null; });
+    }
+
+    function cognitoIdentity(target, body) {
+      return doFetch(
+        'https://cognito-identity.' + config.region + '.amazonaws.com/',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-amz-json-1.1',
+            'X-Amz-Target': 'AWSCognitoIdentityService.' + target,
+          },
+          body: JSON.stringify(body),
+        }
+      ).then(function (res) {
+        return res.json().catch(function () { return {}; }).then(function (data) {
+          if (!res.ok) {
+            throw codedError('GUEST_AUTH',
+              data.message || data.__type ||
+              'Guest sign-in failed (' + res.status + ').');
+          }
+          return data;
+        });
+      });
+    }
+
+    function getGuestCredentials() {
+      var nowMs = options.now ? options.now().getTime() : Date.now();
+      if (guestCredentials && guestCredentials.expiresAt - 60000 > nowMs) {
+        return Promise.resolve(guestCredentials);
+      }
+      if (!config.identityPoolId) {
+        return Promise.reject(codedError('NO_IDENTITY_POOL',
+          'This deployment has no identity pool for guest gardens.'));
+      }
+      return cognitoIdentity('GetId', {
+        IdentityPoolId: config.identityPoolId,
+      }).then(function (idData) {
+        return cognitoIdentity('GetCredentialsForIdentity', {
+          IdentityId: idData.IdentityId,
+        });
+      }).then(function (data) {
+        var creds = data.Credentials || {};
+        if (!creds.AccessKeyId || !creds.SecretKey) {
+          throw codedError('GUEST_AUTH', 'Guest credentials were empty.');
+        }
+        guestCredentials = {
+          accessKeyId: creds.AccessKeyId,
+          secretKey: creds.SecretKey,
+          sessionToken: creds.SessionToken || null,
+          expiresAt: creds.Expiration
+            ? creds.Expiration * 1000 : nowMs + 3600000,
+        };
+        return guestCredentials;
+      });
+    }
+
+    // authMode: 'required' (signed-in ops) or 'optional' (guest
+    // ops: ID token when signed in, guest IAM otherwise).
+    function graphql(query, variables, authMode) {
+      var body = JSON.stringify({ query: query, variables: variables });
+      return getIdToken().then(function (idToken) {
+        if (idToken) {
+          return { 'Content-Type': 'application/json', Authorization: idToken };
+        }
+        if (authMode === 'required') {
+          throw codedError('SIGNED_OUT',
+            'Sign in (Sync panel) to publish or moderate gardens.');
+        }
+        return getGuestCredentials().then(function (credentials) {
+          return signRequest({
+            url: config.graphqlUrl, body: body,
+            credentials: credentials, region: config.region,
+            service: 'appsync', now: options.now,
+            cryptoImpl: options.cryptoImpl,
+          });
+        });
+      }).then(function (headers) {
+        return doFetch(config.graphqlUrl, {
+          method: 'POST', headers: headers, body: body,
+        });
+      }).then(function (res) {
+        return res.json().catch(function () { return {}; }).then(function (data) {
+          if (data.errors && data.errors.length) {
+            var first = data.errors[0] || {};
+            throw codedError(
+              first.errorType || 'GRAPHQL_ERROR',
+              first.message || 'Garden request failed (' + res.status + ').'
+            );
+          }
+          if (!res.ok) {
+            throw codedError('GRAPHQL_ERROR',
+              'Garden request failed (' + res.status + ').');
+          }
+          return data.data || {};
+        });
+      }, function (err) {
+        if (err && err.code) throw err;
+        throw codedError('NETWORK', 'Network request to gardens failed.');
+      });
+    }
+
+    function parseJsonItems(items) {
+      return (items || []).map(function (item) {
+        if (typeof item !== 'string') return item;
+        try { return JSON.parse(item); } catch (err) { return null; }
+      }).filter(Boolean);
+    }
+
+    return {
+      live: true,
+      list: function () {
+        return graphql(
+          'query BrowseGardens($limit: Int) { browseGardens(limit: $limit) { ' +
+            SUMMARY_FIELDS + ' } }',
+          { limit: 50 }, 'optional'
+        ).then(function (data) {
+          return (data.browseGardens || []).map(normalizeGarden).filter(Boolean);
+        });
+      },
+      search: function (query) {
+        return graphql(
+          'query SearchGardens($q: String!, $limit: Int) ' +
+            '{ searchGardens(q: $q, limit: $limit) ' +
+            '{ garden { ' + SUMMARY_FIELDS + ' } score matchedNoteIds } }',
+          { q: query, limit: 50 }, 'optional'
+        ).then(function (data) {
+          // Server-ranked; keep its order (note-body matches are
+          // not in the summary, so no client re-filtering).
+          return (data.searchGardens || []).map(function (result) {
+            return normalizeGarden(result && result.garden);
+          }).filter(Boolean);
+        });
+      },
+      get: function (slug) {
+        return graphql(
+          'query GetGarden($slug: String!) { getGarden(slug: $slug) ' +
+            '{ garden { ' + SUMMARY_FIELDS + ' } notes edges } }',
+          { slug: slug }, 'optional'
+        ).then(function (data) {
+          var page = data.getGarden;
+          if (!page || !page.garden) return null;
+          return normalizeGarden(Object.assign({}, page.garden, {
+            notes: parseJsonItems(page.notes),
+            edges: parseJsonItems(page.edges),
+          }));
+        }, function (err) {
+          // Hidden and missing are the same answer server-side.
+          if (err && (err.code === 'NOT_FOUND' ||
+              /no such garden/i.test(err.message || ''))) return null;
+          throw err;
+        });
+      },
+      publish: function (form, snapshot, spaceId) {
+        var checked = validatePublishForm(form);
+        if (checked.errors.length) {
+          return Promise.reject(new Error(checked.errors.join(' ')));
+        }
+        var problems = publishSnapshotProblems(snapshot);
+        if (problems.length) {
+          return Promise.reject(new Error(problems.join(' ')));
+        }
+        if (!spaceId) {
+          return Promise.reject(new Error('Choose a space to publish.'));
+        }
+        return graphql(
+          'mutation PublishGarden($spaceId: ID!, $slug: String!, ' +
+            '$title: String!, $blurb: String, $tags: [String], ' +
+            '$displayName: String!, $snapshot: AWSJSON!) ' +
+            '{ publishGarden(spaceId: $spaceId, slug: $slug, ' +
+            'title: $title, blurb: $blurb, tags: $tags, ' +
+            'displayName: $displayName, snapshot: $snapshot) { ' +
+            SUMMARY_FIELDS + ' } }',
+          {
+            spaceId: spaceId, slug: checked.form.slug,
+            title: checked.form.title, blurb: checked.form.blurb,
+            tags: checked.form.tags, displayName: checked.form.displayName,
+            // a.json() arguments travel as JSON strings (AWSJSON).
+            snapshot: JSON.stringify(snapshot),
+          },
+          'required'
+        ).then(function (data) { return normalizeGarden(data.publishGarden); });
+      },
+      unpublish: function (slug) {
+        return graphql(
+          'mutation UnpublishGarden($slug: String!) ' +
+            '{ unpublishGarden(slug: $slug) { slug deleted } }',
+          { slug: slug }, 'required'
+        ).then(function (data) { return data.unpublishGarden; });
+      },
+      report: function (slug, reporterKey) {
+        return graphql(
+          'mutation ReportGarden($slug: String!, $reason: String!, ' +
+            '$reporterToken: String) ' +
+            '{ reportGarden(slug: $slug, reason: $reason, ' +
+            'reporterToken: $reporterToken) ' +
+            '{ slug status reportCount autoHidden } }',
+          { slug: slug, reason: 'other', reporterToken: reporterKey || null },
+          'optional'
+        ).then(function (data) {
+          var result = data.reportGarden || {};
+          return {
+            slug: result.slug,
+            status: result.status === 'published' ? 'published' : 'hidden',
+            rawStatus: result.status,
+            reportCount: result.reportCount,
+            autoHidden: !!result.autoHidden,
+          };
+        });
+      },
+      myList: function () {
+        return graphql(
+          'query MyGardens { myGardens { ' + SUMMARY_FIELDS + ' spaceId } }',
+          {}, 'required'
+        ).then(function (data) {
+          return (data.myGardens || []).map(normalizeGarden).filter(Boolean);
+        });
+      },
+      adminList: function () {
+        return graphql(
+          'query AdminListGardens($limit: Int) ' +
+            '{ adminListGardens(limit: $limit) { ' + ADMIN_FIELDS + ' } }',
+          { limit: 100 }, 'required'
+        ).then(function (data) {
+          // normalizeGarden drops ownerId/spaceId before render.
+          return (data.adminListGardens || []).map(normalizeGarden).filter(Boolean);
+        });
+      },
+      adminHide: function (slug) {
+        return graphql(
+          'mutation AdminHideGarden($slug: String!) ' +
+            '{ adminHideGarden(slug: $slug) { ' + ADMIN_FIELDS + ' } }',
+          { slug: slug }, 'required'
+        ).then(function (data) { return normalizeGarden(data.adminHideGarden); });
+      },
+      adminRestore: function (slug) {
+        return graphql(
+          'mutation AdminRestoreGarden($slug: String!) ' +
+            '{ adminRestoreGarden(slug: $slug) { ' + ADMIN_FIELDS + ' } }',
+          { slug: slug }, 'required'
+        ).then(function (data) {
+          return normalizeGarden(data.adminRestoreGarden);
+        });
+      },
+    };
+  }
+
+  // Browser transport selection: live when amplify_outputs.json
+  // parses, labelled stub otherwise. Never throws.
+  function detectTransport(options) {
+    options = options || {};
+    var doFetch = options.fetch || defaultFetch();
+    if (!doFetch) return Promise.resolve(createStubTransport());
+    return doFetch(options.url || './amplify_outputs.json', {
+      cache: 'no-store',
+    }).then(function (res) {
+      if (!res || !res.ok) return createStubTransport();
+      return res.json().then(function (raw) {
+        var config = parseGardenOutputs(raw);
+        return config
+          ? createLiveTransport(Object.assign({}, options, { config: config }))
+          : createStubTransport();
+      }, function () { return createStubTransport(); });
+    }).catch(function () { return createStubTransport(); });
   }
 
   /* ---------- stub transport (labelled demo state) ---------- */
@@ -314,8 +897,22 @@
         if (gardens[form.slug]) {
           return Promise.reject(new Error('That slug is already taken.'));
         }
-        var g = normalizeGarden(Object.assign({}, snapshot, checked.form, {
+        var problems = publishSnapshotProblems(snapshot);
+        if (problems.length) {
+          return Promise.reject(new Error(problems.join(' ')));
+        }
+        var snapNotes = snapshot && snapshot.notes
+          ? Object.keys(snapshot.notes).map(function (id) {
+              return snapshot.notes[id];
+            }) : [];
+        var snapEdges = snapshot && snapshot.links
+          ? Object.keys(snapshot.links).map(function (id) {
+              return snapshot.links[id];
+            }) : [];
+        var g = normalizeGarden(Object.assign({}, checked.form, {
           status: 'published', publishedAt: Date.now(), reportCount: 0,
+          rootId: snapshot && snapshot.rootId,
+          notes: snapNotes, edges: snapEdges,
         }));
         if (!g) return Promise.reject(new Error('Invalid garden snapshot.'));
         gardens[g.slug] = g;
@@ -368,7 +965,26 @@
     var doc = rootEl.ownerDocument;
     var transport = options.transport ||
       (typeof window !== 'undefined' && window.TrellisGardensTransport) ||
-      createStubTransport();
+      null;
+    if (!transport) {
+      // Async live-vs-stub detection behind a delegating proxy,
+      // so the section renders immediately either way.
+      var detected = detectTransport(options).then(function (resolved) {
+        if (resolved.stub) showStubBanner();
+        return resolved;
+      });
+      transport = {};
+      ['list', 'search', 'get', 'publish', 'unpublish', 'report',
+       'myList', 'adminList', 'adminHide', 'adminRestore']
+        .forEach(function (method) {
+          transport[method] = function () {
+            var args = arguments;
+            return detected.then(function (resolved) {
+              return resolved[method].apply(resolved, args);
+            });
+          };
+        });
+    }
     var reporterKey = options.reporterKey || null;
     if (!reporterKey && typeof window !== 'undefined') {
       try {
@@ -408,13 +1024,15 @@
     rootEl.appendChild(el('h2', 'gardens-title', '✳ Public gardens'));
     var status = el('p', 'gardens-status');
     status.setAttribute('aria-live', 'polite');
-    if (transport.stub) {
+    function showStubBanner() {
+      if (status.textContent) return;
       status.textContent =
-        'Demo data: the gardens backend is not wired up on this ' +
-        'deployment yet, so browsing, publishing, reporting and ' +
+        'Demo data: no gardens backend is configured on this ' +
+        'deployment, so browsing, publishing, reporting and ' +
         'admin actions below run against a local stub and nothing ' +
         'leaves this device.';
     }
+    if (transport.stub) showStubBanner();
     rootEl.appendChild(status);
     var view = el('div', 'gardens-view');
     rootEl.appendChild(view);
@@ -454,7 +1072,15 @@
       view.appendChild(results);
       var load = query ? transport.search(query) : transport.list();
       load.then(function (gardens) {
-        var visible = searchGardens(gardens, query);
+        // Search results arrive ranked (server token search, or
+        // the stub's ranking) and summaries carry no note bodies
+        // to re-match against, so keep their order; browse gets
+        // the client title ordering.
+        var visible = query
+          ? (gardens || []).map(normalizeGarden).filter(function (g) {
+              return g && g.status === 'published';
+            })
+          : searchGardens(gardens, query);
         if (!visible.length) {
           results.appendChild(el('p', null,
             query ? 'No gardens match that search.' : 'No public gardens yet.'));
@@ -537,10 +1163,18 @@
     function plantCopy(g) {
       var importer = typeof window !== 'undefined' &&
         window.TrellisGardenImport;
-      if (importer && typeof importer.importGarden === 'function') {
-        Promise.resolve(importer.importGarden(g)).then(function () {
-          setStatus('Planted a copy of "' + g.title + '" in your spaces. ' +
-            attributionLine(g));
+      if (importer && typeof importer.plantCopy === 'function') {
+        var planted = importer.plantCopy(gardenToSnapshot(g), {});
+        if (!planted.ok) {
+          setStatus('Could not plant that garden: ' +
+            ((planted.problems || [])[0] || planted.reason));
+          return;
+        }
+        openStore().then(function (store) {
+          return store.putSpace(planted.space);
+        }).then(function () {
+          setStatus('Planted a copy of "' + g.title +
+            '" — reload to see it in your spaces. ' + planted.attribution);
         }).catch(fail);
         return;
       }
@@ -562,8 +1196,9 @@
           idMap[n.id] = id;
           space.notes[id] = {
             id: id, title: n.title, body: n.body,
-            x: 40 + (i % 3) * 250, y: 40 + Math.floor(i / 3) * 190,
-            color: n.color, pinned: false, collapsed: false,
+            x: typeof n.x === 'number' ? n.x : 40 + (i % 3) * 250,
+            y: typeof n.y === 'number' ? n.y : 40 + Math.floor(i / 3) * 190,
+            color: n.color, pinned: n.pinned, collapsed: n.collapsed,
             createdAt: Date.now(), updatedAt: Date.now(),
           };
         });
@@ -576,10 +1211,15 @@
         };
         g.edges.forEach(function (e) {
           if (!idMap[e.fromId] || !idMap[e.toId]) return;
-          var linkId = e.kind + ':' + idMap[e.fromId] + ':' + idMap[e.toId];
+          var fromId = idMap[e.fromId];
+          var toId = idMap[e.toId];
+          if (e.kind === 'opposition' && fromId > toId) {
+            var swap = fromId; fromId = toId; toId = swap;
+          }
+          var linkId = e.kind + ':' + fromId + ':' + toId;
           space.links[linkId] = {
             id: linkId, kind: e.kind,
-            fromId: idMap[e.fromId], toId: idMap[e.toId],
+            fromId: fromId, toId: toId,
             tieNote: e.tieNote,
           };
         });
@@ -639,7 +1279,7 @@
         }
         loadSelectedSpace(spaceSelect.value).then(function (space) {
           var snapshot = snapshotFromSpace(space, checked.form);
-          return transport.publish(checked.form, snapshot);
+          return transport.publish(checked.form, snapshot, space.id);
         }).then(function (g) {
           setStatus('Published "' + g.title + '" as ' + g.slug + '.');
           showGarden(g.slug);
@@ -701,7 +1341,7 @@
           var row = el('article', 'gardens-card');
           row.appendChild(el('h4', null, g.title + ' (' + g.slug + ')'));
           row.appendChild(el('p', 'gardens-byline',
-            'by ' + g.displayName + ' · status: ' + g.status +
+            'by ' + g.displayName + ' · status: ' + (g.rawStatus || g.status) +
             ' · reports: ' + g.reportCount));
           if (g.status === 'published') {
             row.appendChild(button('Hide', function () {
@@ -733,7 +1373,13 @@
     searchGardens: searchGardens,
     inertTextSegments: inertTextSegments,
     snapshotFromSpace: snapshotFromSpace,
+    gardenToSnapshot: gardenToSnapshot,
+    publishSnapshotProblems: publishSnapshotProblems,
     attributionLine: attributionLine,
+    parseGardenOutputs: parseGardenOutputs,
+    createLiveTransport: createLiveTransport,
+    detectTransport: detectTransport,
+    signRequest: signRequest,
     createStubTransport: createStubTransport,
     demoGardens: demoGardens,
     mount: mount,
