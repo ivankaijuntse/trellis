@@ -1001,3 +1001,22 @@ content edits ship as a PR here, then the publish step re-runs.
   invite rotation, revoke clears canonical, presence race)
   plus handler/backend wiring pins. Code only, no AWS deploy;
   PR #20 re-review + fresh Codex review owed on #797.
+- 2026-12-28 (board #810, Codex P1x2 on PR #20 head 9928d0b):
+  canonical invite row is now retained as a consumed/revoked
+  tombstone on accept/revoke/owner-consume (status field,
+  TTL a full invite lifetime past the spend) instead of being
+  deleted, so a GSI-lagged superseded token can no longer read
+  as a pre-#803 legacy invite and redeem after its replacement
+  was accepted or revoked; re-inviting overwrites the tombstone.
+  Member rows carry a `revision` re-minted on every successful
+  write (update + accept) and the conditional put pins it
+  alongside `updatedAt` (legacy rows: `attribute_not_exists`
+  for both, first new write stamps a revision), so a
+  same-millisecond demotion fails a stale self-profile/accept
+  write instead of being reverted. Regression check in
+  `tests/collab-backend.test.cjs` (GSI-hidden rotate ->
+  accept/revoke replacement -> old token still invalid;
+  frozen-clock revision churn; same-ms demotion vs profile
+  put and vs accept) plus handler condition/tombstone pins.
+  Code only, no AWS deploy; PR #20 re-review + fresh Codex
+  review owed on #797.

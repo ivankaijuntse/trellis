@@ -40,26 +40,55 @@ async function queryAll(params: any, limit: number) {
 }
 
 // Condition pinning a member-row Put to the state the core just
-// read (memberExpectation in collab-core, board #801): no row
-// read -> the row must still not exist (owner-profile creation,
-// first join); row read -> it must still exist with the same
-// updatedAt (attribute_not_exists(updatedAt) for legacy rows
-// without one). A concurrent delete/role change fails the
-// condition instead of being overwritten by a stale full row.
+// read (memberExpectation in collab-core, boards #801/#810): no
+// row read -> the row must still not exist (owner-profile
+// creation, first join); row read -> it must still exist with
+// the same updatedAt and revision (attribute_not_exists(...)
+// for legacy rows without them). Revision is re-minted on every
+// successful write, so a same-millisecond demotion — updatedAt
+// unchanged — still fails a stale write's condition instead of
+// being overwritten by it.
 function memberCondition(expected: any) {
   if (!expected || !expected.exists) {
     return { ConditionExpression: 'attribute_not_exists(spaceId)' };
   }
+  const parts = ['attribute_exists(spaceId)'];
+  const values: any = {};
   if (expected.updatedAt === undefined || expected.updatedAt === null) {
-    return {
-      ConditionExpression:
-        'attribute_exists(spaceId) AND attribute_not_exists(updatedAt)',
-    };
+    parts.push('attribute_not_exists(updatedAt)');
+  } else {
+    parts.push('updatedAt = :expectedUpdatedAt');
+    values[':expectedUpdatedAt'] = expected.updatedAt;
+  }
+  if (expected.revision === undefined || expected.revision === null) {
+    parts.push('attribute_not_exists(revision)');
+  } else {
+    parts.push('revision = :expectedRevision');
+    values[':expectedRevision'] = expected.revision;
   }
   return {
-    ConditionExpression:
-      'attribute_exists(spaceId) AND updatedAt = :expectedUpdatedAt',
-    ExpressionAttributeValues: { ':expectedUpdatedAt': expected.updatedAt },
+    ConditionExpression: parts.join(' AND '),
+    ...(Object.keys(values).length
+      ? { ExpressionAttributeValues: values }
+      : {}),
+  };
+}
+
+// Consumed/revoked canonical tombstone (board #810): the
+// current-invite row is retained, pointing at the spent token,
+// until every superseded token has expired. Deleting it would
+// make a GSI-lagged superseded token indistinguishable from a
+// pre-#803 legacy invite (canonical absent) and redeemable
+// again after the replacement was accepted or revoked.
+function canonicalTombstone(canonical: any, tokenHash: string, status: string) {
+  return {
+    __typename: 'SpaceInviteCurrent',
+    spaceId: canonical.spaceId,
+    email: canonical.email,
+    currentTokenHash: tokenHash,
+    status,
+    updatedAt: canonical.updatedAt,
+    expiresAtEpoch: canonical.expiresAtEpoch,
   };
 }
 
@@ -182,9 +211,10 @@ const store = {
       );
       return;
     }
-    // Revoke/consume: delete the invite and the canonical row
-    // pointing at it in one transaction. A cancel means the
-    // canonical row points at a newer invite (or is absent):
+    // Revoke/consume: delete the invite and replace the
+    // canonical row pointing at it with a tombstone in one
+    // transaction (board #810). A cancel means the canonical
+    // row points at a newer invite (or is absent, legacy):
     // delete only this invite row, never the newer pointer.
     try {
       await doc.send(
@@ -197,9 +227,10 @@ const store = {
               },
             },
             {
-              Delete: {
+              Put: {
                 TableName: tables.inviteCurrent,
-                Key: { spaceId: canonical.spaceId, email: canonical.email },
+                Item: canonicalTombstone(
+                  canonical, tokenHash, canonical.status || 'revoked'),
                 ConditionExpression: 'currentTokenHash = :tokenHash',
                 ExpressionAttributeValues: { ':tokenHash': tokenHash },
               },
@@ -218,22 +249,30 @@ const store = {
     // Single-use and rotation-safe, atomically: the invite row
     // is deleted only if it still exists and is unexpired at
     // transaction time, the canonical current-invite row must
-    // still point at this token (board #803 — a rotation landing
+    // still point at this token as current and is left as a
+    // consumed tombstone (boards #803/#810 — a rotation landing
     // mid-accept cancels instead of letting the superseded role
-    // through; a legacy invite with no canonical row conditions
-    // on it still being absent), and the member row lands in the
-    // same transaction, conditioned on the member state the
+    // through, and a GSI-lagged superseded token cannot redeem
+    // afterwards as legacy; a legacy invite with no canonical
+    // row conditions on it still being absent), and the member
+    // row lands in the same transaction, conditioned on the member state the
     // core read (board #801) so a concurrent demotion/removal
     // cancels instead of being overwritten. A cancel leaves the
     // invite intact; the core re-reads and retries, or reports
     // INVITE_INVALID when the invite was spent/rotated away.
     const canonicalItem = canonical && canonical.expectedTokenHash
       ? {
-          Delete: {
+          Put: {
             TableName: tables.inviteCurrent,
-            Key: { spaceId: canonical.spaceId, email: canonical.email },
-            ConditionExpression: 'currentTokenHash = :tokenHash',
-            ExpressionAttributeValues: { ':tokenHash': tokenHash },
+            Item: canonicalTombstone(canonical, tokenHash, 'consumed'),
+            ConditionExpression:
+              'currentTokenHash = :tokenHash AND ' +
+              '(attribute_not_exists(#status) OR #status = :current)',
+            ExpressionAttributeNames: { '#status': 'status' },
+            ExpressionAttributeValues: {
+              ':tokenHash': tokenHash,
+              ':current': 'current',
+            },
           },
         }
       : {

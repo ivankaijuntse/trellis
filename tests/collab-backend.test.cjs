@@ -23,15 +23,22 @@ async function check(name, fn) {
 
 // Same rule as memberCondition in the collab handler: no row
 // read -> row must still not exist; row read -> still exists
-// with the same updatedAt (absent updatedAt matches absent).
+// with the same updatedAt and revision (absent matches absent;
+// revision is re-minted per write, board #810, so a same-ms
+// demotion still mismatches).
 function matchesExpectation(current, expected) {
   if (!expected) return true;
   if (!expected.exists) return !current;
   if (!current) return false;
-  if (expected.updatedAt === undefined || expected.updatedAt === null) {
-    return current.updatedAt === undefined || current.updatedAt === null;
-  }
-  return current.updatedAt === expected.updatedAt;
+  const updatedAtMatches =
+    expected.updatedAt === undefined || expected.updatedAt === null
+      ? current.updatedAt === undefined || current.updatedAt === null
+      : current.updatedAt === expected.updatedAt;
+  const revisionMatches =
+    expected.revision === undefined || expected.revision === null
+      ? current.revision === undefined || current.revision === null
+      : current.revision === expected.revision;
+  return updatedAtMatches && revisionMatches;
 }
 
 function makeStore() {
@@ -93,16 +100,26 @@ function makeStore() {
         .filter((r) => r.spaceId === spaceId)
         .map(clone);
     },
-    // With a canonical key (revoke/consume): the canonical row
-    // goes too, but only if it still points at this token — a
-    // newer pointer is never deleted by an older revoke.
+    // With a canonical key (revoke/consume): if the canonical
+    // row still points at this token it becomes a consumed/
+    // revoked tombstone (board #810), never a deletion — a
+    // GSI-lagged superseded token must not read as legacy. A
+    // newer pointer is never touched by an older revoke.
     async deleteInvite(tokenHash, canonical) {
       invites.delete(tokenHash);
       if (canonical) {
         const key = canonical.spaceId + '|' + canonical.email;
         const current = inviteCurrent.get(key);
         if (current && current.currentTokenHash === tokenHash) {
-          inviteCurrent.delete(key);
+          inviteCurrent.set(key, {
+            __typename: 'SpaceInviteCurrent',
+            spaceId: canonical.spaceId,
+            email: canonical.email,
+            currentTokenHash: tokenHash,
+            status: canonical.status || 'revoked',
+            updatedAt: canonical.updatedAt,
+            expiresAtEpoch: canonical.expiresAtEpoch,
+          });
         }
       }
     },
@@ -117,7 +134,8 @@ function makeStore() {
       const canonicalKey = canonical.spaceId + '|' + canonical.email;
       const current = inviteCurrent.get(canonicalKey);
       if (canonical.expectedTokenHash) {
-        if (!current || current.currentTokenHash !== tokenHash) return false;
+        if (!current || current.currentTokenHash !== tokenHash ||
+            (current.status && current.status !== 'current')) return false;
       } else if (current) {
         return false;
       }
@@ -126,7 +144,18 @@ function makeStore() {
         return false;
       }
       invites.delete(tokenHash);
-      inviteCurrent.delete(canonicalKey);
+      if (canonical.expectedTokenHash) {
+        // Consumed tombstone retained (board #810).
+        inviteCurrent.set(canonicalKey, {
+          __typename: 'SpaceInviteCurrent',
+          spaceId: canonical.spaceId,
+          email: canonical.email,
+          currentTokenHash: tokenHash,
+          status: 'consumed',
+          updatedAt: canonical.updatedAt,
+          expiresAtEpoch: canonical.expiresAtEpoch,
+        });
+      }
       members.set(key, clone(member));
       return true;
     },
@@ -667,7 +696,9 @@ async function main() {
         /INVITE_INVALID/);
       const member = await service.acceptSpaceInvite(invitee, { token: second.token });
       assert.strictEqual(member.role, 'viewer', 'downgraded role is what redeems');
-      assert.strictEqual(store._inviteCurrent.size, 0, 'canonical consumed on accept');
+      assert.strictEqual(
+        [...store._inviteCurrent.values()][0].status, 'consumed',
+        'canonical left as consumed tombstone (board #810)');
     }
     // Concurrent creates for one address: neither sees the other
     // through the GSI; the last transaction to land is the only
@@ -767,7 +798,9 @@ async function main() {
       await service.revokeSpaceInvite(OWNER, {
         spaceId: 'space-1', inviteId: created.inviteId,
       });
-      assert.strictEqual(store._inviteCurrent.size, 0, 'canonical cleared on revoke');
+      assert.strictEqual(
+        [...store._inviteCurrent.values()][0].status, 'revoked',
+        'canonical left as revoked tombstone (board #810)');
       const again = await service.createSpaceInvite(OWNER, {
         spaceId: 'space-1', email: 'rev@example.com', role: 'viewer',
       });
@@ -802,6 +835,157 @@ async function main() {
       assert.strictEqual(
         store._presence.get('space-1|' + EDITOR.userId).cursorX, 77,
         'fresher presence row preserved');
+    }
+  });
+
+  await check('canonical tombstone + member revision (board #810, Codex P1x2)', async () => {
+    // Accept variant: editor invite hidden by GSI lag, rotated
+    // to viewer, viewer accepted — the superseded editor token
+    // must still fail afterwards (before #810 the canonical row
+    // was deleted on accept, so it read as legacy and redeemed
+    // as editor).
+    {
+      const store = await seededStore();
+      const service = makeService(store);
+      const first = await service.createSpaceInvite(OWNER, {
+        spaceId: 'space-1', email: 'tomb@example.com', role: 'editor',
+      });
+      const realList = store.listInvites.bind(store);
+      store.listInvites = async () => []; // GSI has not caught up
+      const second = await service.createSpaceInvite(OWNER, {
+        spaceId: 'space-1', email: 'tomb@example.com', role: 'viewer',
+      });
+      store.listInvites = realList;
+      const invitee = {
+        userId: 'user-tomb', email: 'tomb@example.com', emailVerified: true,
+      };
+      const member = await service.acceptSpaceInvite(invitee, { token: second.token });
+      assert.strictEqual(member.role, 'viewer');
+      const tombstone = await store.getCanonicalInvite('space-1', 'tomb@example.com');
+      assert.strictEqual(tombstone.status, 'consumed', 'tombstone retained');
+      assert.strictEqual(
+        tombstone.currentTokenHash, core.hashInviteToken(second.token));
+      assert.ok(
+        tombstone.expiresAtEpoch * 1000 > nowMs + core.INVITE_TTL_MS - 1000,
+        'tombstone outlives superseded tokens');
+      await rejects(
+        service.acceptSpaceInvite(invitee, { token: first.token }),
+        /INVITE_INVALID/);
+      assert.strictEqual(
+        store._members.get('space-1|user-tomb').role, 'viewer',
+        'superseded editor token did not upgrade the member');
+    }
+    // Revoke variant: same setup, replacement revoked instead
+    // of accepted — the superseded editor token must still fail.
+    {
+      const store = await seededStore();
+      const service = makeService(store);
+      const first = await service.createSpaceInvite(OWNER, {
+        spaceId: 'space-1', email: 'tomb2@example.com', role: 'editor',
+      });
+      const realList = store.listInvites.bind(store);
+      store.listInvites = async () => [];
+      const second = await service.createSpaceInvite(OWNER, {
+        spaceId: 'space-1', email: 'tomb2@example.com', role: 'viewer',
+      });
+      store.listInvites = realList;
+      await service.revokeSpaceInvite(OWNER, {
+        spaceId: 'space-1', inviteId: second.inviteId,
+      });
+      const tombstone = await store.getCanonicalInvite('space-1', 'tomb2@example.com');
+      assert.strictEqual(tombstone.status, 'revoked', 'tombstone retained');
+      const invitee = {
+        userId: 'user-tomb2', email: 'tomb2@example.com', emailVerified: true,
+      };
+      await rejects(
+        service.acceptSpaceInvite(invitee, { token: first.token }),
+        /INVITE_INVALID/);
+      await rejects(
+        service.acceptSpaceInvite(invitee, { token: second.token }),
+        /INVITE_INVALID/);
+      assert.ok(!store._members.has('space-1|user-tomb2'), 'no member written');
+      // Re-inviting after the tombstone issues a fresh token.
+      const third = await service.createSpaceInvite(OWNER, {
+        spaceId: 'space-1', email: 'tomb2@example.com', role: 'viewer',
+      });
+      const member = await service.acceptSpaceInvite(invitee, { token: third.token });
+      assert.strictEqual(member.role, 'viewer');
+    }
+    // Frozen clock: revision changes on every successful member
+    // write even though updatedAt cannot.
+    {
+      const store = await seededStore();
+      const service = makeService(store);
+      await service.updateSpaceMember(EDITOR, {
+        spaceId: 'space-1', userId: EDITOR.userId, displayName: 'One',
+      });
+      const firstRow = { ...store._members.get('space-1|' + EDITOR.userId) };
+      await service.updateSpaceMember(EDITOR, {
+        spaceId: 'space-1', userId: EDITOR.userId, displayName: 'Two',
+      });
+      const secondRow = store._members.get('space-1|' + EDITOR.userId);
+      assert.strictEqual(secondRow.updatedAt, firstRow.updatedAt, 'clock frozen');
+      assert.ok(firstRow.revision, 'revision minted');
+      assert.notStrictEqual(
+        secondRow.revision, firstRow.revision, 'revision changes per write');
+    }
+    // Same-ms demotion vs stale self-profile put: updatedAt is
+    // unchanged by the demotion, only revision moves — the
+    // stale put must fail its condition and retry as viewer
+    // (before #810 it passed and restored editor).
+    {
+      const store = await seededStore();
+      const row = store._members.get('space-1|' + EDITOR.userId);
+      row.updatedAt = new Date(nowMs).toISOString();
+      row.revision = 'rev-1';
+      const service = makeService(store);
+      const realPut = store.putMember.bind(store);
+      let raced = false;
+      store.putMember = async (putRow, expected) => {
+        if (!raced) {
+          raced = true;
+          const current = store._members.get('space-1|' + EDITOR.userId);
+          current.role = 'viewer'; // demoted in the same millisecond
+          current.revision = 'rev-2';
+          assert.strictEqual(current.updatedAt, row.updatedAt);
+        }
+        return realPut(putRow, expected);
+      };
+      const profile = await service.updateSpaceMember(EDITOR, {
+        spaceId: 'space-1', userId: EDITOR.userId, displayName: 'Eddie',
+      });
+      assert.strictEqual(profile.role, 'viewer', 'same-ms demotion preserved');
+      const finalRow = store._members.get('space-1|' + EDITOR.userId);
+      assert.strictEqual(finalRow.role, 'viewer');
+      assert.notStrictEqual(finalRow.revision, 'rev-2', 'retry re-minted revision');
+    }
+    // Same-ms demotion vs stale invite accept: accepting as a
+    // stale-read editor must not revert the demotion.
+    {
+      const store = await seededStore();
+      const row = store._members.get('space-1|' + EDITOR.userId);
+      row.updatedAt = new Date(nowMs).toISOString();
+      row.revision = 'rev-1';
+      const service = makeService(store);
+      const created = await service.createSpaceInvite(OWNER, {
+        spaceId: 'space-1', email: EDITOR.email, role: 'viewer',
+      });
+      const realAccept = store.acceptInvite.bind(store);
+      let attempts = 0;
+      store.acceptInvite = async (args) => {
+        attempts += 1;
+        if (attempts === 1) {
+          const current = store._members.get('space-1|' + EDITOR.userId);
+          current.role = 'viewer';
+          current.revision = 'rev-2';
+        }
+        return realAccept(args);
+      };
+      const member = await service.acceptSpaceInvite(EDITOR, {
+        token: created.token,
+      });
+      assert.strictEqual(attempts, 2, 'cancelled accept retried');
+      assert.strictEqual(member.role, 'viewer', 'same-ms demotion not reverted');
     }
   });
 
@@ -897,6 +1081,14 @@ async function main() {
     assert.ok(handler.includes('attribute_not_exists(spaceId)'));
     assert.ok(handler.includes('attribute_exists(spaceId)'));
     assert.ok(handler.includes('updatedAt = :expectedUpdatedAt'));
+    // Revision condition (board #810): every member write
+    // re-mints revision, so same-ms writes still mismatch.
+    assert.ok(handler.includes('revision = :expectedRevision'));
+    assert.ok(handler.includes('attribute_not_exists(revision)'));
+    // Canonical tombstone (board #810): accept/revoke retain the
+    // row as consumed/revoked instead of deleting it.
+    assert.ok(handler.includes("canonicalTombstone(canonical, tokenHash, 'consumed')"));
+    assert.ok(handler.includes("canonical.status || 'revoked'"));
     assert.ok(handler.includes('...memberCondition(expectedMember)'));
     assert.ok(handler.includes('...(expected ? memberCondition(expected) : {})'));
     // Invite rotation is canonical-row atomic in the adapter

@@ -26,7 +26,11 @@
  *   current-invite row per (spaceId, email) is written in the
  *   same transaction as the new invite, and acceptance is
  *   conditioned on the canonical row still pointing at the
- *   presented token — never on enumerating pending invites
+ *   presented token (accept/revoke leave a consumed/revoked
+ *   tombstone in that row, board #810, so a GSI-lagged
+ *   superseded token cannot pass as a pre-#803 legacy invite
+ *   once the replacement is spent) — never on enumerating
+ *   pending invites
  *   through the eventually consistent space-index GSI, which can
  *   miss a just-created invite and leave a rotated-away (e.g.
  *   editor) token redeemable after a downgrade to viewer.
@@ -166,9 +170,13 @@ export function presenceProjection(row) {
  * conditions the Put on the row still being in exactly this
  * state — attribute_not_exists(spaceId) when no row was read
  * (owner-profile creation, first join), otherwise
- * attribute_exists(spaceId) plus updatedAt still equal to the
- * read value (attribute_not_exists(updatedAt) for legacy rows
- * without one). A concurrent delete or role change therefore
+ * attribute_exists(spaceId) plus updatedAt and revision still
+ * equal to the read values (attribute_not_exists(...) for
+ * legacy rows without them). Revision is re-minted on every
+ * successful member write (board #810): updatedAt alone is a
+ * millisecond timestamp, so a same-ms demotion left it
+ * unchanged and a stale write still passed. A concurrent
+ * delete or role change therefore
  * fails the write instead of being overwritten by a stale full
  * row: a removed member cannot be resurrected by an in-flight
  * profile update, and a demotion cannot be reverted by an
@@ -177,8 +185,27 @@ export function presenceProjection(row) {
  */
 export function memberExpectation(existing) {
   return existing
-    ? { exists: true, updatedAt: existing.updatedAt ?? null }
-    : { exists: false, updatedAt: null };
+    ? {
+        exists: true,
+        updatedAt: existing.updatedAt ?? null,
+        revision: existing.revision ?? null,
+      }
+    : { exists: false, updatedAt: null, revision: null };
+}
+
+/*
+ * Whether the canonical current-invite row blocks presenting
+ * tokenHash (boards #803/#810): a row pointing at a different
+ * token means this one was superseded, and a consumed/revoked
+ * tombstone means the current token was already spent — in
+ * both cases a GSI-lagged superseded row must not fall back
+ * to the pre-#803 legacy path (canonical absent). Rows written
+ * before #810 have no status and count as current.
+ */
+function canonicalBlocks(canonical, tokenHash) {
+  return Boolean(canonical) &&
+    (canonical.currentTokenHash !== tokenHash ||
+      (canonical.status && canonical.status !== 'current'));
 }
 
 export function createCollabService({ store, getSpace, now, randomToken, randomId }) {
@@ -288,6 +315,7 @@ export function createCollabService({ store, getSpace, now, randomToken, randomI
         spaceId,
         email,
         currentTokenHash: row.tokenHash,
+        status: 'current',
         inviteId: row.inviteId,
         role,
         createdBy: caller.userId,
@@ -326,12 +354,18 @@ export function createCollabService({ store, getSpace, now, randomToken, randomI
       .find((r) => r.inviteId === args.inviteId);
     if (!row) throw codedError('NOT_FOUND', 'no such invite');
     // Delete the invite and, if the canonical row still points
-    // at it, the canonical row too (one transaction in the
-    // adapter), so a revoked token can never be redeemed and no
-    // dangling canonical pointer survives it.
+    // at it, replace that row with a revoked tombstone (one
+    // transaction in the adapter, board #810): deleting the
+    // canonical row would let a GSI-lagged superseded token
+    // read as a pre-#803 legacy invite and redeem after the
+    // replacement was revoked. The tombstone outlives every
+    // superseded token (all minted before the revoke).
     await store.deleteInvite(row.tokenHash, {
       spaceId,
       email: row.email,
+      status: 'revoked',
+      updatedAt: new Date(clock()).toISOString(),
+      expiresAtEpoch: Math.floor(clock() / 1000) + INVITE_TTL_MS / 1000,
     });
     return { ...inviteProjection(row), revoked: true };
   }
@@ -374,12 +408,15 @@ export function createCollabService({ store, getSpace, now, randomToken, randomI
       // away token is already dead, canonical check first.
       const canonical = await store.getCanonicalInvite(
         invite.spaceId, invite.email);
-      if (canonical && canonical.currentTokenHash !== tokenHash) {
+      if (canonicalBlocks(canonical, tokenHash)) {
         throw codedError('INVITE_INVALID', 'invite link is invalid or expired');
       }
       await store.deleteInvite(tokenHash, {
         spaceId: invite.spaceId,
         email: invite.email,
+        status: 'consumed',
+        updatedAt: new Date(clock()).toISOString(),
+        expiresAtEpoch: Math.floor(clock() / 1000) + INVITE_TTL_MS / 1000,
       });
       const ownerRow = await store.getMember(invite.spaceId, caller.userId);
       return memberProjection({
@@ -410,7 +447,7 @@ export function createCollabService({ store, getSpace, now, randomToken, randomI
       // the retry sees the mismatch above.
       const canonical = await store.getCanonicalInvite(
         invite.spaceId, invite.email);
-      if (canonical && canonical.currentTokenHash !== tokenHash) {
+      if (canonicalBlocks(canonical, tokenHash)) {
         throw codedError('INVITE_INVALID', 'invite link is invalid or expired');
       }
       const existing = await store.getMember(invite.spaceId, caller.userId);
@@ -432,11 +469,13 @@ export function createCollabService({ store, getSpace, now, randomToken, randomI
         color: color ?? (existing && existing.color) ?? null,
         joinedAt: (existing && existing.joinedAt) ?? new Date(attemptMs).toISOString(),
         updatedAt: new Date(attemptMs).toISOString(),
+        revision: mintId(),
       };
       // Atomic in the adapter: delete the invite (conditioned on
-      // it still existing and being unexpired), delete/condition
-      // the canonical row (it must still point at this token, or
-      // still be absent for a legacy invite), and put the member
+      // it still existing and being unexpired), tombstone/
+      // condition the canonical row (it must still point at this
+      // token and is left as a consumed tombstone, board #810,
+      // or still be absent for a legacy invite), and put the member
       // row (conditioned on the state read above) in one
       // transaction, so a token can never be spent twice, a
       // rotation landing mid-accept cancels instead of letting
@@ -451,6 +490,9 @@ export function createCollabService({ store, getSpace, now, randomToken, randomI
           spaceId: invite.spaceId,
           email: invite.email,
           expectedTokenHash: canonical ? tokenHash : null,
+          updatedAt: new Date(attemptMs).toISOString(),
+          expiresAtEpoch:
+            Math.floor(attemptMs / 1000) + INVITE_TTL_MS / 1000,
         },
       });
       if (accepted) return memberProjection(member);
@@ -514,6 +556,7 @@ export function createCollabService({ store, getSpace, now, randomToken, randomI
         color: color ?? (existing && existing.color) ?? null,
         joinedAt: (existing && existing.joinedAt) ?? space.createdAt ?? nowIso,
         updatedAt: nowIso,
+        revision: mintId(),
       };
       if (await store.putMember(row, memberExpectation(existing))) {
         return memberProjection(row);
