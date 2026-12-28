@@ -1218,6 +1218,24 @@ async function main() {
       'attribute_not_exists(memberCount) OR memberCount < :cap'));
     assert.ok(handler.includes('SET memberCount = memberCount - :one'));
     assert.ok(handler.includes('SpaceMemberCount'));
+    // Remove conflict retry (board #819): deleteMember must not
+    // treat every TransactionCanceledException as already-gone
+    // (concurrent removes / remove-vs-accept conflict on the
+    // shared counter row while the member still exists). It
+    // inspects CancellationReasons, bounded-retries
+    // TransactionConflict, and reserves false for the member
+    // delete's own ConditionalCheckFailed (item 0).
+    const deleteMember = handler.slice(
+      handler.indexOf('async deleteMember'),
+      handler.indexOf('async createInvite'));
+    assert.ok(deleteMember.includes('err.CancellationReasons'));
+    assert.ok(deleteMember.includes("reason.Code === 'TransactionConflict'"));
+    assert.ok(deleteMember.includes('attempt < 2'), 'bounded conflict retry');
+    assert.ok(deleteMember.includes(
+      "reasons[0].Code === 'ConditionalCheckFailed'"));
+    assert.ok(!deleteMember.includes(
+      "name === 'TransactionCanceledException') return false"),
+      'no blanket cancel-as-not-found in deleteMember');
     assert.doesNotMatch(
       data,
       /\b(?:SpaceInvite|SpacePresence|SpaceMember)\s*:\s*a\s*\.model\s*\(/,

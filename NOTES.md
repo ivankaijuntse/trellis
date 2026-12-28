@@ -1039,3 +1039,22 @@ content edits ship as a PR here, then the publish step re-runs.
   re-accept at cap, counter row pinned) plus handler
   condition pins. Code only, no AWS deploy; Tier B integrator
   review + fresh @codex review owed before merge.
+- 2026-12-28 (board #819, Codex P2 on PR #22 head a120a97):
+  removeSpaceMember no longer reports NOT_FOUND on a
+  transaction conflict. The handler's deleteMember inspected
+  no cancel reason, so concurrent removes or a remove racing
+  an accept — conflicting on the shared member-count counter
+  row — cancelled as TransactionConflict and read as
+  already-removed while the member retained access. It now
+  reads CancellationReasons: TransactionConflict retries
+  boundedly (3 attempts, counter re-read each time so a
+  counter seeded by the racing accept is still decremented),
+  false is reserved for the member delete's own
+  ConditionalCheckFailed, and any other cancel (or a conflict
+  outliving the bound) throws. Atomic cap semantics unchanged:
+  conditioned delete + decrement in one transaction, no double
+  decrement, no phantom seat. Handler pins in
+  `tests/collab-backend.test.cjs` (conflict-retry vs
+  condition-false, no blanket cancel-as-not-found). Code only,
+  no AWS deploy; PR #22 re-review (#817) + fresh @codex review
+  owed before merge.
