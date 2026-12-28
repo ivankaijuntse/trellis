@@ -746,3 +746,16 @@ content edits ship as a PR here, then the publish step re-runs.
   (retry and unpublish cleanup, no orphans) and ban hiding
   with an empty owner GSI, in
   `tests/gardens-backend.test.cjs` (32 checks).
+- 2026-12-28 (board #751, Codex P2 on PR #12): derived
+  PublicEdge sort keys no longer colon-join
+  (`kind:fromId:toId` collided for colon note ids, e.g.
+  `a:b->c` vs `a->b:c`, submitting duplicate DynamoDB sort
+  keys in one batch). `sanitizeSnapshot` now stores the JSON
+  tuple `["kind","fromId","toId"]` as `edgeId`; nothing
+  parses `edgeId` (frontend PR #11 included — `fromId`/`toId`
+  are separate fields), and `replaceEdges` deletes keys not
+  in the new set, so old colon-form rows are replaced on the
+  next publish. The 1024-byte cap now measures the JSON form.
+  Regression check pins the colliding pair publishing as two
+  distinct rows, in `tests/gardens-backend.test.cjs`
+  (33 checks).

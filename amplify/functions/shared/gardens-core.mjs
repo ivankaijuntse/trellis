@@ -250,10 +250,17 @@ export function sanitizeSnapshot(snapshot) {
     // same tie cannot be published twice in mirror image.
     let { fromId, toId } = raw;
     if (raw.kind === 'opposition' && fromId > toId) [fromId, toId] = [toId, fromId];
-    const key = JSON.stringify([raw.kind, fromId, toId]);
-    if (edgeKeys.has(key)) continue;
-    edgeKeys.add(key);
-    const edgeId = raw.kind + ':' + fromId + ':' + toId;
+    // The stored edgeId is the JSON tuple itself, not
+    // kind:fromId:toId: note ids may contain colons, so the
+    // colon-joined form collides (a:b->c vs a->b:c) and would
+    // submit duplicate DynamoDB sort keys in one batch.
+    // Nothing parses edgeId back apart (fromId/toId are stored
+    // as their own fields), and replaceEdges deletes rows
+    // whose key is not in the new set, so pre-existing
+    // colon-form rows are replaced on the next publish.
+    const edgeId = JSON.stringify([raw.kind, fromId, toId]);
+    if (edgeKeys.has(edgeId)) continue;
+    edgeKeys.add(edgeId);
     if (new TextEncoder().encode(edgeId).length > MAX_EDGE_KEY_BYTES) {
       throw codedError(
         'BAD_REQUEST',

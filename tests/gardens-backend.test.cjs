@@ -755,7 +755,7 @@ async function main() {
 
   await check('derived edge key over 1024 UTF-8 bytes is refused before any writes', async () => {
     const { service, store } = makeService();
-    // Two 200-char 3-byte note ids: kind:from:to is ~1208 bytes.
+    // Two 200-char 3-byte note ids: the JSON-tuple key is ~1216 bytes.
     const fromId = '€'.repeat(200);
     const toId = '€'.repeat(199) + 'x';
     const bad = snapshot({
@@ -774,8 +774,9 @@ async function main() {
     assert.strictEqual(store._notes.size, 0, 'no notes written');
     assert.strictEqual(store._tokens.size, 0, 'no tokens written');
     // Boundary: exactly 1024 bytes passes, one more byte fails.
-    // 'branch:' + ':' = 8; 200x3-byte = 600; 138x3-byte + 2 = 416.
-    const exactTo = '€'.repeat(138) + 'ab';
+    // JSON tuple overhead '["branch","",""]' = 16; 200x3-byte = 600;
+    // 136x3-byte = 408. 16 + 600 + 408 = 1024.
+    const exactTo = '€'.repeat(136);
     const exact = snapshot({
       notes: {
         [fromId]: { id: fromId, title: 'A', body: '' },
@@ -795,6 +796,37 @@ async function main() {
       rootId: fromId,
     });
     assert.throws(() => core.sanitizeSnapshot(over), /edge key exceeds 1024/);
+  });
+
+  await check('colon note ids do not collide in derived edge keys', async () => {
+    const { service, store } = makeService();
+    // a:b->c and a->b:c both colon-join to branch:a:b:c; the
+    // JSON-tuple edgeId keeps them distinct, so publish writes
+    // two PublicEdge rows with distinct sort keys.
+    const snap = snapshot({
+      notes: {
+        'a:b': { id: 'a:b', title: 'AB', body: '' },
+        c: { id: 'c', title: 'C', body: '' },
+        a: { id: 'a', title: 'A', body: '' },
+        'b:c': { id: 'b:c', title: 'BC', body: '' },
+      },
+      links: [
+        { kind: 'branch', fromId: 'a:b', toId: 'c', tieNote: '' },
+        { kind: 'branch', fromId: 'a', toId: 'b:c', tieNote: '' },
+      ],
+      rootId: 'a',
+    });
+    const clean = core.sanitizeSnapshot(snap);
+    assert.strictEqual(clean.edges.length, 2);
+    assert.notStrictEqual(clean.edges[0].id, clean.edges[1].id);
+    await service.publishGarden(OWNER, publishArgs({ snapshot: snap }));
+    const rows = await store.listEdges([...store._gardens.keys()][0]);
+    assert.strictEqual(rows.length, 2);
+    assert.strictEqual(new Set(rows.map((r) => r.id)).size, 2);
+    assert.deepStrictEqual(
+      rows.map((r) => r.fromId + '->' + r.toId).sort(),
+      ['a->b:c', 'a:b->c']
+    );
   });
 
   await check('ban starting during publishing hides even when setBanned lands after publish', async () => {
