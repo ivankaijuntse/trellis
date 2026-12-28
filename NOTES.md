@@ -764,3 +764,24 @@ content edits ship as a PR here, then the publish step re-runs.
   (amplify/README step 6) still owed: signed-out browse/search/
   open/plant/report and admin restore against the real backend
   cannot be exercised from here (no deploy/AWS access).
+- 2026-12-28 (board #765, plant-a-copy outbox sync): fixing the
+  #732 Tier B / Codex P2 finding on PR #11 — plant-a-copy stored
+  the copied space with `putSpace` only, queueing zero outbox
+  ops, so sync (`ensureSpace` metadata + outbox upload) left a
+  second device with an empty space. Both plant paths in
+  `public/js/gardens.js` (the `TrellisGardenImport.plantCopy`
+  path and the local-copy fallback) now go through the exported
+  `queuePlantedSpace(store, space, Model, Oplog)`: normalize,
+  `putSpace` an empty shell (name/theme/autoTidy ride
+  `ensureSpace`), then replay every copied note (attribution
+  note included), edge and `space.setRoot` through
+  `store.localEdit` with ops minted from `store.deviceId()`,
+  mirroring app.js `createSpace`. A rejected op or any failure
+  deletes the half-planted space instead of leaving an
+  unsyncable copy; without `TrellisModel`/`TrellisOplog` the UI
+  refuses rather than planting local-only. Large gardens queue
+  one op per note/edge (sync chunking already honours the
+  50-op/256KB batch caps). Pinned by a `tests/gardens.test.cjs`
+  check asserting the exact outbox op sequence and that
+  replaying those ops onto a fresh shell converges to the
+  planted notes/links/root/attribution.

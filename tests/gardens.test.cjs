@@ -10,6 +10,11 @@
 const assert = require('node:assert');
 const Gardens = require('../public/js/gardens.js');
 const GardenImport = require('../public/js/garden-import.js');
+const Model = require('../public/js/model.js');
+const Oplog = require('../public/js/oplog.js');
+const Storage = require('../public/js/storage.js');
+const { createFakeIndexedDB, createFakeLocalStorage } =
+  require('./fake-indexeddb.cjs');
 
 let checks = 0;
 function check(name, fn) {
@@ -176,6 +181,71 @@ async function main() {
       'two notes + attribution note');
     assert.ok(planted.attribution.includes('Wren'));
     assert.ok(!planted.space.notes.n1, 'ids remapped');
+  });
+
+  await check('planted copy queues outbox ops for its contents', async () => {
+    const g = Gardens.normalizeGarden({
+      slug: 'plant-me', title: 'Plant Me', blurb: 'b', tags: ['x'],
+      displayName: 'Wren', status: 'published', rootId: 'n1',
+      notes: [
+        { id: 'n1', title: 'Root', body: 'r', x: 0, y: 0 },
+        { id: 'n2', title: 'Leaf', body: 'l', x: 9, y: 9 },
+      ],
+      edges: [
+        { kind: 'branch', fromId: 'n1', toId: 'n2', tieNote: 'grows' },
+        { kind: 'opposition', fromId: 'n2', toId: 'n1', tieNote: '' },
+      ],
+    });
+    const planted = GardenImport.plantCopy(
+      Gardens.gardenToSnapshot(g), {});
+    assert.strictEqual(planted.ok, true);
+    const store = await Storage.openStore({
+      indexedDB: createFakeIndexedDB(),
+      localStorage: createFakeLocalStorage(),
+    });
+    const stored = await Gardens.queuePlantedSpace(
+      store, planted.space, Model, Oplog);
+    // Local copy is whole: both notes, attribution note, the
+    // garden edges plus the attribution edge, and the root.
+    assert.strictEqual(Object.keys(stored.notes).length, 3);
+    assert.strictEqual(Object.keys(stored.links).length, 3);
+    assert.strictEqual(stored.rootId, planted.space.rootId);
+    assert.strictEqual(
+      stored.notes[planted.attributionNoteId].body,
+      planted.attribution);
+    // And every piece of it is in the outbox for sync (board
+    // #765: putSpace alone queued nothing).
+    const outbox = await store.listOutbox(planted.space.id);
+    assert.deepStrictEqual(outbox.map((op) => op.type), [
+      'note.create', 'note.create', 'note.create',
+      'edge.add', 'edge.add', 'edge.add',
+      'space.setRoot',
+    ]);
+    const created = outbox
+      .filter((op) => op.type === 'note.create')
+      .map((op) => op.payload.title).sort();
+    assert.deepStrictEqual(
+      created, ['About this garden', 'Leaf', 'Root']);
+    const rootOp = outbox[outbox.length - 1];
+    assert.strictEqual(rootOp.payload.rootId, planted.space.rootId);
+    // A second device that only discovers the shell metadata
+    // converges to the planted contents by replaying the ops.
+    const shell = Model.createSpace({
+      id: planted.space.id, name: planted.space.name,
+    });
+    const results = Oplog.applyOps(shell, outbox);
+    assert.ok(results.every((r) => r.applied),
+      'every planted op applies on a fresh shell');
+    assert.deepStrictEqual(
+      Object.keys(shell.notes).sort(),
+      Object.keys(stored.notes).sort());
+    assert.deepStrictEqual(
+      Object.keys(shell.links).sort(),
+      Object.keys(stored.links).sort());
+    assert.strictEqual(shell.rootId, stored.rootId);
+    assert.strictEqual(
+      shell.notes[planted.attributionNoteId].body,
+      planted.attribution);
   });
 
   const stub = Gardens.createStubTransport();

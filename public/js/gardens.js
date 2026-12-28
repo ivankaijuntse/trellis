@@ -24,7 +24,11 @@
  * (public/js/garden-import.js): snapshotFromSpace builds that
  * shape, plant-a-copy converts a fetched garden back into it and
  * plants via TrellisGardenImport.plantCopy, falling back to a
- * local IndexedDB copy when the import lane is absent.
+ * local IndexedDB copy when the import lane is absent. Either
+ * way the copy is stored through queuePlantedSpace (board
+ * #765): an empty shell plus note/edge/root ops queued via
+ * localEdit, so the planted contents sync to other devices
+ * instead of existing only in this device's IndexedDB.
  *
  * Rendering safety: garden content is untrusted. Everything is
  * rendered with textContent (no innerHTML anywhere in this
@@ -368,6 +372,85 @@
     return 'Planted from the public garden "' + garden.title +
       '" (' + garden.slug + ') by ' + garden.displayName +
       (garden.licence ? ' · ' + garden.licence : '');
+  }
+
+  // Persist a planted copy so it syncs (board #765): putSpace of
+  // the finished space alone queues zero outbox ops, and sync
+  // only uploads outbox ops (ensureSpace carries name/root/theme
+  // metadata), so a second device would discover an empty space.
+  // Mirror app.js createSpace instead: store an empty shell
+  // (name/theme/autoTidy ride ensureSpace), then replay every
+  // copied note (attribution included), edge and the root
+  // through store.localEdit, which applies optimistically and
+  // queues each op in the outbox in one transaction. A rejected
+  // op or any failure removes the half-planted space rather
+  // than leaving a copy that can never sync whole.
+  function queuePlantedSpace(store, space, Model, Oplog) {
+    // Coerce before minting ops: an invalid colour or non-finite
+    // position in a note.create payload would be rejected by the
+    // backend and poison every later outbox batch.
+    space = Model.normalizeSpace(space);
+    var shell = Model.createSpace({
+      id: space.id,
+      name: space.name,
+      rootId: null,
+      theme: space.theme || null,
+      autoTidy: space.autoTidy === true,
+      createdAt: space.createdAt,
+      updatedAt: space.updatedAt,
+    });
+    return store.deviceId().then(function (deviceId) {
+      var clock = Oplog.createClock(deviceId);
+      function edit(type, payload) {
+        return store.localEdit(Oplog.createOp({
+          spaceId: space.id,
+          deviceId: deviceId,
+          clock: clock,
+          type: type,
+          payload: payload,
+        })).then(function (result) {
+          if (!result.applied) {
+            throw new Error(
+              'planted ' + type + ' rejected: ' + result.reason);
+          }
+          return result;
+        });
+      }
+      var chain = store.putSpace(shell);
+      Object.keys(space.notes).forEach(function (id) {
+        var n = space.notes[id];
+        chain = chain.then(function () {
+          return edit('note.create', {
+            noteId: n.id, title: n.title, body: n.body,
+            x: n.x, y: n.y, color: n.color || null,
+            pinned: n.pinned === true,
+            collapsed: n.collapsed === true,
+            createdAt: n.createdAt,
+          });
+        });
+      });
+      Object.keys(space.links).forEach(function (id) {
+        var l = space.links[id];
+        chain = chain.then(function () {
+          return edit('edge.add', {
+            kind: l.kind, fromId: l.fromId, toId: l.toId,
+            tieNote: l.tieNote || '',
+          });
+        });
+      });
+      if (space.rootId) {
+        chain = chain.then(function () {
+          return edit('space.setRoot', { rootId: space.rootId });
+        });
+      }
+      return chain.then(function () {
+        return store.getSpace(space.id);
+      }).catch(function (err) {
+        return store.deleteSpace(space.id).catch(function () {
+          return null;
+        }).then(function () { throw err; });
+      });
+    });
   }
 
   /* ---------- live transport (board #720 backend, #762 wiring) ---------- */
@@ -1161,6 +1244,15 @@
     }
 
     function plantCopy(g) {
+      var Model = typeof window !== 'undefined' && window.TrellisModel;
+      var Oplog = typeof window !== 'undefined' && window.TrellisOplog;
+      if (!Model || !Oplog) {
+        // Without the op log the copy could not queue for sync;
+        // refuse rather than plant a silently local-only space.
+        setStatus('Plant-a-copy needs the local app storage, ' +
+          'which is not available here.');
+        return;
+      }
       var importer = typeof window !== 'undefined' &&
         window.TrellisGardenImport;
       if (importer && typeof importer.plantCopy === 'function') {
@@ -1171,7 +1263,7 @@
           return;
         }
         openStore().then(function (store) {
-          return store.putSpace(planted.space);
+          return queuePlantedSpace(store, planted.space, Model, Oplog);
         }).then(function () {
           setStatus('Planted a copy of "' + g.title +
             '" — reload to see it in your spaces. ' + planted.attribution);
@@ -1181,9 +1273,8 @@
       // Fallback until the #722 import lane merges: copy into a
       // fresh local space with remapped ids and an attribution
       // note, through the same storage the app shell uses.
-      var Model = typeof window !== 'undefined' && window.TrellisModel;
       var Storage = typeof window !== 'undefined' && window.TrellisStorage;
-      if (!Model || !Storage) {
+      if (!Storage) {
         setStatus('Plant-a-copy needs the local app storage, ' +
           'which is not available here.');
         return;
@@ -1224,7 +1315,8 @@
           };
         });
         space.rootId = attributionId;
-        return store.putSpace(Model.normalizeSpace(space));
+        return queuePlantedSpace(
+          store, Model.normalizeSpace(space), Model, Oplog);
       }).then(function () {
         setStatus('Planted a copy of "' + g.title +
           '" — reload to see it in your spaces. ' + attributionLine(g));
@@ -1374,6 +1466,7 @@
     inertTextSegments: inertTextSegments,
     snapshotFromSpace: snapshotFromSpace,
     gardenToSnapshot: gardenToSnapshot,
+    queuePlantedSpace: queuePlantedSpace,
     publishSnapshotProblems: publishSnapshotProblems,
     attributionLine: attributionLine,
     parseGardenOutputs: parseGardenOutputs,
