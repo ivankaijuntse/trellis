@@ -926,3 +926,32 @@ content edits ship as a PR here, then the publish step re-runs.
   live re-verify still owed (publish, signed-out
   browse/search/open, report, admin hide/restore, guest
   private-op 401, public-response privacy).
+- 2026-12-28 (board #795): collab convergence contracts pinned by
+  `tests/collab-convergence.test.cjs` — multi-actor simulation over
+  the real Storage + Sync client stack against the mock transport's
+  server contract (per-space monotonic `seq` total order, opId
+  dedupe, cursor pages). Contracts asserted: after all actors push
+  and pull to the same headSeq, replicas hold byte-identical
+  canonical state, equal to a from-scratch replay of the
+  seq-ordered log; same-field and move-vs-move conflicts resolve
+  last-writer-wins by seq (push order flips the winner — HLC/device
+  never arbitrate), disjoint fields merge; concurrent create of
+  one noteId keeps the first seq; tombstones drop later edits and
+  branch adds into a deleted note, children re-parent onto the
+  deleted note's parent (delete-vs-edit outcome differs by seq
+  order, replicas still agree); cycle-creating branch adds are
+  rejected identically everywhere, including the optimistic
+  originator rebasing its losing op away; duplicate push dedupes
+  by opId and full-log redelivery is a no-op; gapped/out-of-order
+  delivery holds the cursor at the gap and refill converges;
+  three-actor online/offline interleavings and a >1-batch offline
+  queue (120 ops) drain and converge. No `amplify/**` or
+  `public/js` changes; live two-account convergence against the
+  deployed backend still owed once #793/#794 land. Also added
+  `SUBMISSION.md`: hackathon checklist only (submit by 2027-01-14,
+  deadline 2027-01-15 23:59 PT; video <3min, ~500-word article,
+  live URL, public repo + OSI licence, owner-local proof bundle),
+  owner decisions flagged (category tag, Admins, takedown email,
+  licence wording, deploy/billing owner) and pre-submit cleanup
+  (delete sandboxes, budget screenshot, final clean deploy from
+  main, signed-out smoke). No AWS deploy.
