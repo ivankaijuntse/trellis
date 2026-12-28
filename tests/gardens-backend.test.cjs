@@ -64,6 +64,12 @@ function makeStore() {
       row.updatedAt = updatedAt;
       return true;
     },
+    async updateGardenPendingTokens(id, pendingJson) {
+      const row = gardens.get(id);
+      if (!row) return false;
+      row.pendingTokenDeltaJson = pendingJson;
+      return true;
+    },
     async deleteGarden(id) {
       gardens.delete(id);
     },
@@ -237,7 +243,7 @@ async function main() {
     assert.strictEqual(garden.publishedSeq, 42);
     assert.strictEqual(garden.noteCount, 2);
     assert.deepStrictEqual(garden.tags, ['food', 'fermentation']);
-    for (const field of ['ownerId', 'spaceId', 'ownerEmail', 'browseKey', 'tokenPostingsJson']) {
+    for (const field of ['ownerId', 'spaceId', 'ownerEmail', 'browseKey', 'tokenPostingsJson', 'pendingTokenDeltaJson']) {
       assert.ok(!(field in garden), field + ' must not be guest-readable');
     }
     const page = await service.getGarden(GUEST, { slug: 'fermentation-garden' });
@@ -525,6 +531,23 @@ async function main() {
     const byToken = Object.fromEntries(postings.map((p) => [p.token, p.weight]));
     assert.deepStrictEqual(byToken, { alpha: 10, beta: 8, kai: 2, gamma: 5, delta: 1, epsilon: 1 });
     assert.ok(postings.length <= core.MAX_POSTINGS_PER_GARDEN);
+    // Pending-delta bound: postings already in the base manifest
+    // cost no delta bytes; new postings past the delta budget are
+    // trimmed, so manifest + delta stay within the item budget.
+    const many = [];
+    for (let i = 0; i < 50; i += 1) {
+      many.push({ token: 'tok' + i, postingKey: 'g#noteBody#note-' + i });
+    }
+    const base = new Set(['tok0|g#noteBody#note-0', 'tok1|g#noteBody#note-1']);
+    const bounded = core.boundPostingsForPublish(many, 100000, base, 200);
+    assert.ok(Buffer.byteLength(JSON.stringify(bounded.pending), 'utf8') <= 200);
+    assert.ok(bounded.kept.length < many.length, 'delta budget trims new postings');
+    assert.ok(
+      bounded.kept.some((p) => p.token === 'tok0') &&
+        !bounded.pending.some((p) => p.token === 'tok0'),
+      'base postings are kept at no delta cost'
+    );
+    assert.ok(core.MAX_TOKEN_MANIFEST_BYTES + core.MAX_PENDING_TOKEN_DELTA_BYTES < 400 * 1024);
   });
 
   await check('concurrent hide/ban during re-publish is not overwritten to published', async () => {
@@ -1104,6 +1127,282 @@ async function main() {
     assert.deepStrictEqual(all.map((g) => g.slug), ['hidden-new', 'hidden-mid', 'hidden-old']);
   });
 
+
+  await check('publisher ban hides every published garden of the owner, not only the named one', async () => {
+    const { service, store } = makeService();
+    await service.publishGarden(OWNER, publishArgs());
+    await service.publishGarden(
+      OWNER,
+      publishArgs({ slug: 'second-garden', title: 'Second Garden', blurb: 'More kraut' })
+    );
+    await service.publishGarden(
+      OTHER,
+      publishArgs({ spaceId: 'space-2', slug: 'quiet-corner', displayName: 'Rin' })
+    );
+    // An already auto-hidden garden of the owner keeps its state.
+    await service.publishGarden(
+      OWNER,
+      publishArgs({ slug: 'third-garden', title: 'Third Garden' })
+    );
+    const autoRow = store._gardens.get('third-garden');
+    autoRow.status = 'hidden-auto';
+    autoRow.browseKey = 'hidden';
+    assert.strictEqual((await service.browseGardens({})).length, 3);
+    const banned = await service.adminSetPublisherBan(ADMIN, {
+      slug: 'fermentation-garden', banned: true,
+    });
+    assert.strictEqual(banned.status, 'hidden-admin');
+    for (const slug of ['fermentation-garden', 'second-garden']) {
+      const row = store._gardens.get(slug);
+      assert.strictEqual(row.status, 'hidden-admin', slug + ' hidden by the ban');
+      assert.strictEqual(row.browseKey, 'hidden');
+      await assert.rejects(service.getGarden(GUEST, { slug }), /no such garden/);
+    }
+    assert.strictEqual(
+      store._gardens.get('third-garden').status, 'hidden-auto',
+      'already-hidden garden keeps its moderation state'
+    );
+    assert.strictEqual(
+      store._gardens.get('quiet-corner').status, 'published',
+      "another owner's garden is untouched"
+    );
+    // Only the other owner's garden remains guest-visible/searchable.
+    assert.deepStrictEqual(
+      (await service.browseGardens({})).map((g) => g.slug), ['quiet-corner']
+    );
+    assert.deepStrictEqual(
+      (await service.searchGardens({ q: 'kraut' })).map((r) => r.garden.slug),
+      ['quiet-corner']
+    );
+    await assert.rejects(
+      service.publishGarden(OWNER, publishArgs({ slug: 'fourth-garden' })),
+      /may not publish/
+    );
+    // Unbanning does not unhide: restore stays an explicit admin act.
+    await service.adminSetPublisherBan(ADMIN, {
+      slug: 'fermentation-garden', banned: false,
+    });
+    assert.strictEqual(store._gardens.get('second-garden').status, 'hidden-admin');
+    assert.strictEqual((await service.browseGardens({})).length, 1);
+  });
+
+  await check('crash after replaceTokens: pending manifest cleans orphans on retry/unpublish, search ignores them', async () => {
+    const { service, store } = makeService();
+    const slug = 'fermentation-garden';
+    await service.publishGarden(OWNER, publishArgs());
+    assert.strictEqual((await service.searchGardens({ q: 'kraut' })).length, 1);
+    // Republish B writes its tokens, then crashes before the
+    // final garden put commits B's manifest.
+    const replaceTokens = store.replaceTokens.bind(store);
+    let crashOnce = true;
+    store.replaceTokens = async (gardenId, postings, oldPostings) => {
+      await replaceTokens(gardenId, postings, oldPostings);
+      if (crashOnce) {
+        crashOnce = false;
+        throw new Error('simulated crash after replaceTokens');
+      }
+    };
+    const snapshotB = snapshot();
+    snapshotB.notes['note-1'].title = 'Pickling basics';
+    await assert.rejects(
+      service.publishGarden(
+        OWNER,
+        publishArgs({ title: 'Pickling Garden', blurb: 'Vinegar notes', snapshot: snapshotB })
+      ),
+      /simulated crash after replaceTokens/
+    );
+    const crashedRow = store._gardens.get(slug);
+    assert.ok(
+      !crashedRow.tokenPostingsJson.includes('vinegar'),
+      'committed manifest is still the pre-crash snapshot'
+    );
+    assert.ok(
+      crashedRow.pendingTokenDeltaJson.includes('vinegar'),
+      'pending delta names the crashed attempt'
+    );
+    assert.ok(
+      [...store._tokens.values()].some((p) => p.token === 'vinegar'),
+      'crashed postings physically exist'
+    );
+    // ...but they are not searchable: search reconciles against
+    // the committed manifest.
+    assert.deepStrictEqual(await service.searchGardens({ q: 'vinegar' }), []);
+    // Retry with a third, different snapshot: cleanup deletes
+    // the crashed attempt's postings, not only the old manifest's.
+    const snapshotC = snapshot();
+    snapshotC.notes['note-1'].title = 'Miso basics';
+    await service.publishGarden(
+      OWNER,
+      publishArgs({ title: 'Miso Garden', blurb: 'Miso notes', snapshot: snapshotC })
+    );
+    assert.deepStrictEqual(await service.searchGardens({ q: 'vinegar' }), []);
+    assert.deepStrictEqual(await service.searchGardens({ q: 'kraut' }), []);
+    assert.strictEqual((await service.searchGardens({ q: 'miso' })).length, 1);
+    const row = store._gardens.get(slug);
+    assert.strictEqual(row.pendingTokenDeltaJson, '[]', 'pending cleared on commit');
+    const manifestKeys = new Set(
+      JSON.parse(row.tokenPostingsJson).map((p) => p.token + '|' + p.postingKey)
+    );
+    for (const key of store._tokens.keys()) {
+      assert.ok(manifestKeys.has(key), 'no orphan posting remains: ' + key);
+    }
+    assert.strictEqual(store._tokens.size, manifestKeys.size);
+    // A directly injected orphan (no pending record) is likewise
+    // unsearchable through manifest reconciliation.
+    store._tokens.set('orphantoken|' + slug + '#title#', {
+      token: 'orphantoken', postingKey: slug + '#title#',
+      gardenId: slug, noteId: '', field: 'title', weight: 10,
+    });
+    assert.deepStrictEqual(await service.searchGardens({ q: 'orphantoken' }), []);
+    assert.deepStrictEqual(
+      await service.searchGardens({ q: 'miso orphantoken' }), [],
+      'orphan cannot satisfy one leg of an intersection search'
+    );
+    store._tokens.delete('orphantoken|' + slug + '#title#');
+    // Unpublish after a crash deletes committed + pending postings.
+    const { service: service2, store: store2 } = makeService();
+    await service2.publishGarden(OWNER, publishArgs());
+    const replaceTokens2 = store2.replaceTokens.bind(store2);
+    store2.replaceTokens = async (gardenId, postings, oldPostings) => {
+      await replaceTokens2(gardenId, postings, oldPostings);
+      throw new Error('simulated crash after replaceTokens');
+    };
+    await assert.rejects(
+      service2.publishGarden(
+        OWNER,
+        publishArgs({ title: 'Pickling Garden', blurb: 'Vinegar notes', snapshot: snapshotB })
+      ),
+      /simulated crash after replaceTokens/
+    );
+    assert.ok(store2._tokens.size > 0);
+    const result = await service2.unpublishGarden(OWNER, { slug });
+    assert.strictEqual(result.deleted, true);
+    assert.strictEqual(store2._tokens.size, 0, 'no crashed postings survive unpublish');
+    assert.strictEqual(store2._gardens.size, 0);
+  });
+
+  await check('crash on retry after pending store: prior pending-only postings are pre-deleted, not orphaned', async () => {
+    // Board #766 sequence, for both cleanup paths: publish A,
+    // republish B crashes after replaceTokens (B's postings
+    // written, named only by the pending delta), then retry C
+    // crashes after storing its own pending delta but before
+    // replaceTokens deletes anything. Overwriting B's delta
+    // without pre-deleting B's stale pending-only postings
+    // would orphan them: no later retry/unpublish could name
+    // them. The fix pre-deletes them before the store.
+    async function crashedRetry() {
+      const { service, store } = makeService();
+      const slug = 'fermentation-garden';
+      await service.publishGarden(OWNER, publishArgs());
+      const replaceTokens = store.replaceTokens.bind(store);
+      let mode = 'crash-after';
+      store.replaceTokens = async (gardenId, postings, oldPostings) => {
+        if (mode === 'crash-before') {
+          throw new Error('simulated crash before replaceTokens');
+        }
+        await replaceTokens(gardenId, postings, oldPostings);
+        if (mode === 'crash-after') {
+          throw new Error('simulated crash after replaceTokens');
+        }
+      };
+      const snapshotB = snapshot();
+      snapshotB.notes['note-1'].title = 'Pickling basics';
+      await assert.rejects(
+        service.publishGarden(
+          OWNER,
+          publishArgs({ title: 'Pickling Garden', blurb: 'Vinegar notes', snapshot: snapshotB })
+        ),
+        /simulated crash after replaceTokens/
+      );
+      assert.ok(
+        [...store._tokens.values()].some((p) => p.token === 'vinegar'),
+        'crashed attempt B postings physically exist'
+      );
+      mode = 'crash-before';
+      const snapshotC = snapshot();
+      snapshotC.notes['note-1'].title = 'Miso basics';
+      await assert.rejects(
+        service.publishGarden(
+          OWNER,
+          publishArgs({ title: 'Miso Garden', blurb: 'Miso notes', snapshot: snapshotC })
+        ),
+        /simulated crash before replaceTokens/
+      );
+      const row = store._gardens.get(slug);
+      assert.ok(
+        row.pendingTokenDeltaJson.includes('miso'),
+        'retry C pending delta was stored before the crash'
+      );
+      assert.ok(
+        !row.pendingTokenDeltaJson.includes('vinegar'),
+        'prior pending delta was overwritten'
+      );
+      assert.ok(
+        ![...store._tokens.values()].some(
+          (p) => p.token === 'vinegar' || p.token === 'pickling'
+        ),
+        'prior pending-only postings were pre-deleted, not orphaned'
+      );
+      mode = 'ok';
+      return { service, store, slug };
+    }
+    // Retry with a fourth snapshot completes with no orphans.
+    {
+      const { service, store, slug } = await crashedRetry();
+      const snapshotD = snapshot();
+      snapshotD.notes['note-1'].title = 'Tempeh basics';
+      await service.publishGarden(
+        OWNER,
+        publishArgs({ title: 'Tempeh Garden', blurb: 'Tempeh notes', snapshot: snapshotD })
+      );
+      const row = store._gardens.get(slug);
+      assert.strictEqual(row.pendingTokenDeltaJson, '[]', 'pending cleared on commit');
+      const manifestKeys = new Set(
+        JSON.parse(row.tokenPostingsJson).map((p) => p.token + '|' + p.postingKey)
+      );
+      for (const key of store._tokens.keys()) {
+        assert.ok(manifestKeys.has(key), 'no orphan posting remains: ' + key);
+      }
+      assert.strictEqual(store._tokens.size, manifestKeys.size);
+      assert.strictEqual((await service.searchGardens({ q: 'tempeh' })).length, 1);
+      for (const q of ['vinegar', 'pickling', 'miso', 'kraut']) {
+        assert.deepStrictEqual(await service.searchGardens({ q }), [], q);
+      }
+    }
+    // Unpublish after the same double crash deletes everything.
+    {
+      const { service, store, slug } = await crashedRetry();
+      const result = await service.unpublishGarden(OWNER, { slug });
+      assert.strictEqual(result.deleted, true);
+      assert.strictEqual(store._tokens.size, 0, 'no crashed postings survive unpublish');
+      assert.strictEqual(store._gardens.size, 0);
+    }
+  });
+
+  await check('publisher ban enumerates by scan, not the eventually-consistent owner GSI', async () => {
+    const { service, store } = makeService();
+    await service.publishGarden(OWNER, publishArgs());
+    await service.publishGarden(
+      OWNER,
+      publishArgs({ slug: 'second-garden', title: 'Second Garden' })
+    );
+    // Simulate owner-index GSI lag/cap: it lists nothing, as if
+    // the second garden was just published. Ban enumeration
+    // must still hide it (board #766 advisory P2).
+    store.listByOwner = async () => [];
+    const banned = await service.adminSetPublisherBan(ADMIN, {
+      slug: 'fermentation-garden', banned: true,
+    });
+    assert.strictEqual(banned.status, 'hidden-admin');
+    for (const slug of ['fermentation-garden', 'second-garden']) {
+      assert.strictEqual(
+        store._gardens.get(slug).status, 'hidden-admin',
+        slug + ' hidden despite empty owner GSI'
+      );
+    }
+    assert.deepStrictEqual(await service.browseGardens({}), []);
+  });
+
   await check('schema pins: guest only on public garden ops, no API key, Admins group', () => {
     const read = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
     const data = read('amplify/data/resource.ts');
@@ -1121,6 +1420,11 @@ async function main() {
     assert.ok(handler.includes('createGardenService'), 'handler runs the tested core');
     assert.ok(handler.includes('putGardenIfUnchanged'), 'publish put is conditional');
     assert.ok(handler.includes('updateGardenStatus'), 'moderation writes are field-only updates');
+    assert.ok(
+      handler.includes('updateGardenPendingTokens') &&
+        handler.includes('pendingTokenDeltaJson'),
+      'pending token delta is persisted before replaceTokens'
+    );
     assert.ok(handler.includes('identity.sourceIp'), 'guest IP is the AppSync-observed sourceIp');
     assert.ok(
       handler.includes('Array.isArray(sourceIp)'),
@@ -1143,6 +1447,14 @@ async function main() {
     assert.ok(
       !handler.includes("KeyConditionExpression: 'token = :token'"),
       'no unaliased reserved-word token key condition'
+    );
+    // Ban enumeration pages this scan (board #766): it must be
+    // strongly consistent, or a just-published garden the
+    // owner-index GSI has not caught up with could stay
+    // guest-visible after its publisher is banned.
+    assert.ok(
+      /ScanCommand\(\{[^}]*ConsistentRead: true/.test(handler),
+      'garden scan is strongly consistent for ban enumeration'
     );
     assert.ok(!handler.includes('publicApiKey'));
   });
