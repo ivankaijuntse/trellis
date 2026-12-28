@@ -1,0 +1,539 @@
+/*
+ * Trellis P3 collaboration backend core (board #793, design #617
+ * Phase 3). Pure rules shared by the collab Lambda handler:
+ * SpaceMember roles, email invites, presence. No AWS SDK imports,
+ * so tests/collab-backend.test.cjs exercises every rule against an
+ * in-memory store with the same interface as the DynamoDB adapter
+ * in amplify/functions/collab/handler.ts.
+ *
+ * Security shape (Tier B):
+ * - Private spaces are owner/member only. The owner is Space.owner
+ *   (Cognito sub); SpaceMember rows key userId by sub as well.
+ *   appendOps already role-checks (owner/editor write), opsSince
+ *   is owner/editor/viewer read, and onOp subscription auth is a
+ *   membership-checked AppSync JS pipeline resolver (see
+ *   amplify/data/on-op-*.js) — never a spaceId-only filter.
+ * - Only the owner manages members/invites. A member may edit
+ *   their own displayName/color and may leave; nobody can grant
+ *   or become 'owner' through an invite or a role update.
+ * - Invites are email-bound, expiring, single-use bearer tokens:
+ *   32 random bytes, only the SHA-256 hash is stored, the
+ *   plaintext is returned exactly once from createSpaceInvite for
+ *   the owner to share manually (no email/SMS service, no cost).
+ *   Accept requires a signed-in caller whose verified email claim
+ *   matches the invited address. Re-inviting the same address
+ *   rotates the token (the old pending invite is deleted).
+ * - Presence is ephemeral: heartbeat throttled server-side to at
+ *   most one write per 2s per member, rows expire after 30s
+ *   (DynamoDB TTL plus a read-time heartbeat filter, since TTL
+ *   deletion lags), members only, never in the op log.
+ */
+
+import { createHash, randomBytes } from 'node:crypto';
+import { codedError, roleFor, canRead } from './ops-core.mjs';
+
+export const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const PRESENCE_TTL_MS = 30 * 1000;
+export const PRESENCE_MIN_INTERVAL_MS = 2 * 1000;
+export const MAX_MEMBERS_PER_SPACE = 100;
+export const MAX_PENDING_INVITES_PER_SPACE = 50;
+export const MEMBER_ROLES = ['owner', 'editor', 'viewer'];
+export const INVITABLE_ROLES = ['editor', 'viewer'];
+
+const MEMBER_COLORS = ['leaf', 'dew', 'petal', 'butter', 'lilac', 'clay'];
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+const TOKEN_RE = /^[A-Za-z0-9_-]{32,128}$/;
+
+export function normalizeEmail(email) {
+  if (typeof email !== 'string') return null;
+  const normalized = email.trim().toLowerCase();
+  if (!normalized || normalized.length > 254 || !EMAIL_RE.test(normalized)) {
+    return null;
+  }
+  return normalized;
+}
+
+export function hashInviteToken(token) {
+  return createHash('sha256').update(String(token)).digest('hex');
+}
+
+function validateSpaceId(spaceId) {
+  if (typeof spaceId !== 'string' || !spaceId || spaceId.length > 200) {
+    throw codedError('BAD_REQUEST', 'spaceId is required');
+  }
+  return spaceId;
+}
+
+function validateDisplayName(displayName) {
+  if (displayName === undefined || displayName === null) return null;
+  if (typeof displayName !== 'string' || displayName.length > 80) {
+    throw codedError('BAD_REQUEST', 'displayName must be at most 80 characters');
+  }
+  const trimmed = displayName.trim();
+  return trimmed || null;
+}
+
+function validateColor(color) {
+  if (color === undefined || color === null) return null;
+  if (typeof color !== 'string' ||
+      !(MEMBER_COLORS.includes(color) || HEX_COLOR_RE.test(color))) {
+    throw codedError('BAD_REQUEST', 'color must be a palette name or #rrggbb');
+  }
+  return color;
+}
+
+function validateInvitableRole(role) {
+  if (!INVITABLE_ROLES.includes(role)) {
+    throw codedError('BAD_REQUEST', 'role must be editor or viewer');
+  }
+  return role;
+}
+
+function requireCaller(caller) {
+  if (!caller || !caller.userId) {
+    throw codedError('FORBIDDEN', 'sign-in required');
+  }
+  return caller;
+}
+
+/*
+ * Subscription authorization rule, mirrored by the AppSync JS
+ * pipeline resolver in amplify/data/on-op-*.js (which cannot
+ * import this module): owner/editor/viewer may subscribe, anyone
+ * else is rejected at subscribe time, and delivery is filtered
+ * to exactly this spaceId. The payload is AppendOpsResult
+ * ({spaceId, headSeq, results:[{opId, seq}]}) — a wake-up hint
+ * only; op content still requires the role-checked opsSince
+ * pull, which is the correctness path.
+ */
+export function authorizeOnOp({ space, member, userId }) {
+  const role = roleFor({ space, member, userId });
+  if (!canRead(role)) {
+    throw codedError('FORBIDDEN', 'caller may not subscribe to this space');
+  }
+  return { role, filter: { spaceId: { eq: space.id } } };
+}
+
+export function memberProjection(row) {
+  return {
+    spaceId: row.spaceId,
+    userId: row.userId,
+    role: row.role,
+    displayName: row.displayName ?? null,
+    color: row.color ?? null,
+    joinedAt: row.joinedAt ?? null,
+  };
+}
+
+export function inviteProjection(row) {
+  // Never the token or its hash: list/revoke responses must not
+  // become a second copy of the bearer credential.
+  return {
+    inviteId: row.inviteId,
+    spaceId: row.spaceId,
+    email: row.email,
+    role: row.role,
+    expiresAt: row.expiresAt,
+    createdAt: row.createdAt,
+    createdBy: row.createdBy,
+  };
+}
+
+export function presenceProjection(row) {
+  return {
+    spaceId: row.spaceId,
+    userId: row.userId,
+    displayName: row.displayName ?? null,
+    color: row.color ?? null,
+    cursorX: row.cursorX ?? null,
+    cursorY: row.cursorY ?? null,
+    selectedNoteId: row.selectedNoteId ?? null,
+    heartbeatAt: row.heartbeatAt,
+  };
+}
+
+export function createCollabService({ store, getSpace, now, randomToken, randomId }) {
+  const clock = now || (() => Date.now());
+  const mintToken = randomToken || (() => randomBytes(32).toString('base64url'));
+  const mintId = randomId || (() => randomBytes(16).toString('hex'));
+
+  async function loadSpaceAndRole(spaceId, userId) {
+    const [space, member] = await Promise.all([
+      getSpace(spaceId),
+      store.getMember(spaceId, userId),
+    ]);
+    return { space, member, role: roleFor({ space, member, userId }) };
+  }
+
+  async function requireMember(spaceId, userId) {
+    const loaded = await loadSpaceAndRole(spaceId, userId);
+    if (!canRead(loaded.role)) {
+      throw codedError('FORBIDDEN', 'caller is not a member of this space');
+    }
+    return loaded;
+  }
+
+  async function requireOwner(spaceId, userId) {
+    const loaded = await loadSpaceAndRole(spaceId, userId);
+    if (loaded.role !== 'owner') {
+      throw codedError('FORBIDDEN', 'only the space owner may do this');
+    }
+    return loaded;
+  }
+
+  async function listSpaceMembers(caller, args) {
+    requireCaller(caller);
+    const spaceId = validateSpaceId(args.spaceId);
+    const { space } = await requireMember(spaceId, caller.userId);
+    const rows = await store.listMembers(spaceId);
+    const ownerRow = rows.find((row) => row.userId === space.owner);
+    const owner = memberProjection({
+      spaceId,
+      userId: space.owner,
+      role: 'owner',
+      displayName: ownerRow ? ownerRow.displayName : null,
+      color: ownerRow ? ownerRow.color : null,
+      joinedAt: ownerRow ? ownerRow.joinedAt : space.createdAt ?? null,
+    });
+    const members = rows
+      .filter((row) => row.userId !== space.owner)
+      .sort((a, b) =>
+        String(a.joinedAt || '').localeCompare(String(b.joinedAt || '')) ||
+        a.userId.localeCompare(b.userId))
+      .map(memberProjection);
+    return [owner, ...members];
+  }
+
+  async function createSpaceInvite(caller, args) {
+    requireCaller(caller);
+    const spaceId = validateSpaceId(args.spaceId);
+    await requireOwner(spaceId, caller.userId);
+    const email = normalizeEmail(args.email);
+    if (!email) throw codedError('BAD_REQUEST', 'a valid email is required');
+    if (normalizeEmail(caller.email) === email) {
+      throw codedError('BAD_REQUEST', 'you cannot invite your own email');
+    }
+    const role = validateInvitableRole(args.role);
+    const nowMs = clock();
+    const pending = (await store.listInvites(spaceId))
+      .filter((row) => row.expiresAtEpoch * 1000 > nowMs);
+    // Re-inviting an address rotates its token: at most one live
+    // bearer token per (space, email) ever exists.
+    for (const row of pending.filter((r) => r.email === email)) {
+      await store.deleteInvite(row.tokenHash);
+    }
+    const remaining = pending.filter((r) => r.email !== email);
+    if (remaining.length >= MAX_PENDING_INVITES_PER_SPACE) {
+      throw codedError('QUOTA', 'too many pending invites for this space');
+    }
+    const token = mintToken();
+    const row = {
+      __typename: 'SpaceInvite',
+      tokenHash: hashInviteToken(token),
+      inviteId: mintId(),
+      spaceId,
+      email,
+      role,
+      createdBy: caller.userId,
+      createdAt: new Date(nowMs).toISOString(),
+      expiresAt: new Date(nowMs + INVITE_TTL_MS).toISOString(),
+      expiresAtEpoch: Math.floor((nowMs + INVITE_TTL_MS) / 1000),
+    };
+    if (!(await store.createInvite(row))) {
+      throw codedError('TRANSIENT', 'invite token collision; retry');
+    }
+    // The plaintext token leaves the server exactly here, once.
+    return { ...inviteProjection(row), token };
+  }
+
+  async function listSpaceInvites(caller, args) {
+    requireCaller(caller);
+    const spaceId = validateSpaceId(args.spaceId);
+    await requireOwner(spaceId, caller.userId);
+    const nowMs = clock();
+    return (await store.listInvites(spaceId))
+      .filter((row) => row.expiresAtEpoch * 1000 > nowMs)
+      .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)))
+      .map(inviteProjection);
+  }
+
+  async function revokeSpaceInvite(caller, args) {
+    requireCaller(caller);
+    const spaceId = validateSpaceId(args.spaceId);
+    await requireOwner(spaceId, caller.userId);
+    if (typeof args.inviteId !== 'string' || !args.inviteId) {
+      throw codedError('BAD_REQUEST', 'inviteId is required');
+    }
+    const row = (await store.listInvites(spaceId))
+      .find((r) => r.inviteId === args.inviteId);
+    if (!row) throw codedError('NOT_FOUND', 'no such invite');
+    await store.deleteInvite(row.tokenHash);
+    return { ...inviteProjection(row), revoked: true };
+  }
+
+  async function acceptSpaceInvite(caller, args) {
+    requireCaller(caller);
+    if (!caller.emailVerified || !normalizeEmail(caller.email)) {
+      throw codedError(
+        'FORBIDDEN',
+        'a verified email address is required to accept an invite'
+      );
+    }
+    const token = args.token;
+    if (typeof token !== 'string' || !TOKEN_RE.test(token)) {
+      throw codedError('INVITE_INVALID', 'invite link is invalid or expired');
+    }
+    const displayName = validateDisplayName(args.displayName);
+    const color = validateColor(args.color);
+    const tokenHash = hashInviteToken(token);
+    const invite = await store.getInviteByHash(tokenHash);
+    const nowMs = clock();
+    // Unknown, expired and already-used tokens are deliberately
+    // indistinguishable.
+    if (!invite || invite.expiresAtEpoch * 1000 <= nowMs) {
+      throw codedError('INVITE_INVALID', 'invite link is invalid or expired');
+    }
+    if (normalizeEmail(caller.email) !== invite.email) {
+      throw codedError(
+        'FORBIDDEN',
+        'this invite was issued to a different email address'
+      );
+    }
+    const space = await getSpace(invite.spaceId);
+    if (!space) {
+      throw codedError('INVITE_INVALID', 'invite link is invalid or expired');
+    }
+    if (space.owner === caller.userId) {
+      // Owner invited their own address (only possible before an
+      // email change): consume the token, stay owner.
+      await store.deleteInvite(tokenHash);
+      const ownerRow = await store.getMember(invite.spaceId, caller.userId);
+      return memberProjection({
+        spaceId: invite.spaceId,
+        userId: caller.userId,
+        role: 'owner',
+        displayName: displayName ?? (ownerRow && ownerRow.displayName) ?? null,
+        color: color ?? (ownerRow && ownerRow.color) ?? null,
+        joinedAt: (ownerRow && ownerRow.joinedAt) ?? space.createdAt ?? null,
+      });
+    }
+    const existing = await store.getMember(invite.spaceId, caller.userId);
+    if (!existing) {
+      const members = await store.listMembers(invite.spaceId);
+      const count = members.filter((r) => r.userId !== space.owner).length;
+      if (count >= MAX_MEMBERS_PER_SPACE) {
+        throw codedError('QUOTA', 'this space has too many members');
+      }
+    }
+    // Accepting never downgrades an existing membership.
+    const role = existing && existing.role === 'editor' ? 'editor' : invite.role;
+    const member = {
+      __typename: 'SpaceMember',
+      spaceId: invite.spaceId,
+      userId: caller.userId,
+      role,
+      displayName: displayName ?? (existing && existing.displayName) ?? null,
+      color: color ?? (existing && existing.color) ?? null,
+      joinedAt: (existing && existing.joinedAt) ?? new Date(nowMs).toISOString(),
+      updatedAt: new Date(nowMs).toISOString(),
+    };
+    // Atomic in the adapter: delete the invite (conditioned on it
+    // still existing and being unexpired) and put the member row
+    // in one transaction, so a token can never be spent twice.
+    const accepted = await store.acceptInvite({
+      tokenHash,
+      nowEpoch: Math.floor(nowMs / 1000),
+      member,
+    });
+    if (!accepted) {
+      throw codedError('INVITE_INVALID', 'invite link is invalid or expired');
+    }
+    return memberProjection(member);
+  }
+
+  async function updateSpaceMember(caller, args) {
+    requireCaller(caller);
+    const spaceId = validateSpaceId(args.spaceId);
+    if (typeof args.userId !== 'string' || !args.userId) {
+      throw codedError('BAD_REQUEST', 'userId is required');
+    }
+    const { space, role: callerRole } = await requireMember(spaceId, caller.userId);
+    const isOwner = callerRole === 'owner';
+    const isSelf = args.userId === caller.userId;
+    if (!isOwner && !isSelf) {
+      throw codedError('FORBIDDEN', 'only the space owner may update members');
+    }
+    const targetIsOwner = args.userId === space.owner;
+    if (args.role !== undefined && args.role !== null) {
+      if (!isOwner) {
+        throw codedError('FORBIDDEN', 'only the space owner may change roles');
+      }
+      if (targetIsOwner) {
+        throw codedError('BAD_REQUEST', 'the owner role cannot be changed');
+      }
+      validateInvitableRole(args.role);
+    }
+    const displayName = validateDisplayName(args.displayName);
+    const color = validateColor(args.color);
+    const existing = await store.getMember(spaceId, args.userId);
+    if (!existing && !targetIsOwner) {
+      throw codedError('NOT_FOUND', 'no such member');
+    }
+    const nowIso = new Date(clock()).toISOString();
+    const row = {
+      __typename: 'SpaceMember',
+      spaceId,
+      userId: args.userId,
+      role: targetIsOwner ? 'owner' : (args.role ?? existing.role),
+      displayName: displayName ?? (existing && existing.displayName) ?? null,
+      color: color ?? (existing && existing.color) ?? null,
+      joinedAt: (existing && existing.joinedAt) ?? space.createdAt ?? nowIso,
+      updatedAt: nowIso,
+    };
+    await store.putMember(row);
+    return memberProjection(row);
+  }
+
+  async function removeSpaceMember(caller, args) {
+    requireCaller(caller);
+    const spaceId = validateSpaceId(args.spaceId);
+    if (typeof args.userId !== 'string' || !args.userId) {
+      throw codedError('BAD_REQUEST', 'userId is required');
+    }
+    const { space, role: callerRole } = await requireMember(spaceId, caller.userId);
+    if (args.userId === space.owner) {
+      throw codedError('BAD_REQUEST', 'the owner cannot be removed');
+    }
+    if (callerRole !== 'owner' && args.userId !== caller.userId) {
+      throw codedError('FORBIDDEN', 'only the space owner may remove members');
+    }
+    const existing = await store.getMember(spaceId, args.userId);
+    if (!existing) throw codedError('NOT_FOUND', 'no such member');
+    await store.deleteMember(spaceId, args.userId);
+    await store.deletePresence(spaceId, args.userId);
+    return { spaceId, userId: args.userId, removed: true };
+  }
+
+  function activePresence(rows, nowMs) {
+    return rows
+      .filter((row) => nowMs - row.heartbeatAt < PRESENCE_TTL_MS)
+      .sort((a, b) => a.userId.localeCompare(b.userId))
+      .map(presenceProjection);
+  }
+
+  async function listPresence(caller, args) {
+    requireCaller(caller);
+    const spaceId = validateSpaceId(args.spaceId);
+    await requireMember(spaceId, caller.userId);
+    return activePresence(await store.listPresence(spaceId), clock());
+  }
+
+  async function heartbeatPresence(caller, args) {
+    requireCaller(caller);
+    const spaceId = validateSpaceId(args.spaceId);
+    const { member } = await requireMember(spaceId, caller.userId);
+    for (const field of ['cursorX', 'cursorY']) {
+      const value = args[field];
+      if (value !== undefined && value !== null &&
+          (typeof value !== 'number' || !Number.isFinite(value) ||
+           Math.abs(value) > 1e7)) {
+        throw codedError('BAD_REQUEST', field + ' must be a finite number');
+      }
+    }
+    if (args.selectedNoteId !== undefined && args.selectedNoteId !== null &&
+        (typeof args.selectedNoteId !== 'string' ||
+         args.selectedNoteId.length > 200)) {
+      throw codedError('BAD_REQUEST', 'selectedNoteId is too long');
+    }
+    const displayName = validateDisplayName(args.displayName);
+    const color = validateColor(args.color);
+    const nowMs = clock();
+    const existing = await store.getPresence(spaceId, caller.userId);
+    if (existing && nowMs - existing.heartbeatAt < PRESENCE_MIN_INTERVAL_MS) {
+      // Server-side throttle: at most one presence write per 2s
+      // per member, however fast the client heartbeats. The
+      // caller still gets the current presence list back.
+      return {
+        throttled: true,
+        presence: activePresence(await store.listPresence(spaceId), nowMs),
+      };
+    }
+    const row = {
+      __typename: 'SpacePresence',
+      spaceId,
+      userId: caller.userId,
+      displayName: displayName ??
+        (existing && existing.displayName) ??
+        (member && member.displayName) ?? null,
+      color: color ??
+        (existing && existing.color) ??
+        (member && member.color) ?? null,
+      cursorX: args.cursorX ?? null,
+      cursorY: args.cursorY ?? null,
+      selectedNoteId: args.selectedNoteId ?? null,
+      heartbeatAt: nowMs,
+      expiresAtEpoch: Math.floor((nowMs + PRESENCE_TTL_MS) / 1000),
+    };
+    await store.putPresence(row);
+    return {
+      throttled: false,
+      presence: activePresence(await store.listPresence(spaceId), nowMs),
+    };
+  }
+
+  return {
+    listSpaceMembers,
+    createSpaceInvite,
+    listSpaceInvites,
+    revokeSpaceInvite,
+    acceptSpaceInvite,
+    updateSpaceMember,
+    removeSpaceMember,
+    listPresence,
+    heartbeatPresence,
+  };
+}
+
+/*
+ * Dispatch (board #787 lesson): the deployed AppSync Lambda
+ * resolver supplies event.fieldName at the top level, not
+ * event.info.fieldName; accept both, top level wins. Every new
+ * operation gets a real-AppSync-shape regression test.
+ */
+export function collabFieldName(event) {
+  if (event && typeof event.fieldName === 'string' && event.fieldName) {
+    return event.fieldName;
+  }
+  const info = event && event.info;
+  if (info && typeof info.fieldName === 'string' && info.fieldName) {
+    return info.fieldName;
+  }
+  return undefined;
+}
+
+export function dispatchCollabOperation(service, caller, event) {
+  const args = (event && event.arguments) || {};
+  switch (collabFieldName(event)) {
+    case 'listSpaceMembers':
+      return service.listSpaceMembers(caller, args);
+    case 'createSpaceInvite':
+      return service.createSpaceInvite(caller, args);
+    case 'listSpaceInvites':
+      return service.listSpaceInvites(caller, args);
+    case 'revokeSpaceInvite':
+      return service.revokeSpaceInvite(caller, args);
+    case 'acceptSpaceInvite':
+      return service.acceptSpaceInvite(caller, args);
+    case 'updateSpaceMember':
+      return service.updateSpaceMember(caller, args);
+    case 'removeSpaceMember':
+      return service.removeSpaceMember(caller, args);
+    case 'listPresence':
+      return service.listPresence(caller, args);
+    case 'heartbeatPresence':
+      return service.heartbeatPresence(caller, args);
+    default:
+      throw new Error('unknown collab operation');
+  }
+}

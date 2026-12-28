@@ -3,7 +3,7 @@
   "private": true,
   "scripts": {
     "typecheck": "tsc --noEmit -p amplify/tsconfig.json",
-    "test:backend": "node tests/backend.test.cjs && node tests/gardens-backend.test.cjs",
+    "test:backend": "node tests/backend.test.cjs && node tests/gardens-backend.test.cjs && node tests/collab-backend.test.cjs",
     "test": "node tests/run-all.cjs",
     "synth": "tsx amplify/synth.ts"
   },

@@ -2,6 +2,7 @@ import { type ClientSchema, a, defineData } from '@aws-amplify/backend';
 import { appendOps } from '../functions/appendOps/resource';
 import { opsSince } from '../functions/opsSince/resource';
 import { gardens } from '../functions/gardens/resource';
+import { collab } from '../functions/collab/resource';
 
 /*
  * Trellis data API — lane G (board #628), design board #617.
@@ -24,11 +25,18 @@ import { gardens } from '../functions/gardens/resource';
  * unpublish/myGardens are authenticated; admin operations need
  * the Admins group (also re-checked in the Lambda).
  *
- * No subscription in P1: a spaceId-only subscription filter would
- * leak opIds/seqs to any signed-in user who learns a spaceId, and
- * membership cannot be checked in a subscription resolver.
- * Clients pull by cursor (the correctness path) until a
- * membership-checked subscription design exists. Snapshot/
+ * P3 collab (board #793): SpaceInvite/SpacePresence are likewise
+ * raw internal tables; members/invites/presence are reached only
+ * through the authenticated collab Lambda operations below, and
+ * only the owner manages members/invites. The onOp subscription
+ * is membership-checked at subscribe time by an AppSync JS
+ * pipeline resolver (on-op-space.js + on-op-member.js: Space
+ * owner or SpaceMember editor/viewer, then an enhanced filter on
+ * exactly that spaceId) — a plain spaceId argument filter would
+ * leak opIds/seqs to any signed-in user who learns a spaceId.
+ * The subscription payload is AppendOpsResult only (a wake-up
+ * hint); clients still pull op content by cursor through
+ * opsSince, which is the correctness path. Snapshot/
  * compaction surface is likewise deferred whole (no storage
  * bucket, no SnapshotMeta) until server-side materialization is
  * built; SpaceCounter is the sole source of headSeq.
@@ -266,6 +274,187 @@ const schema = a
       .returns(a.ref('AdminGarden'))
       .handler(a.handler.function(gardens))
       .authorization((allow) => [allow.groups(['Admins'])]),
+
+    // ---- P3 collab (board #793) ----
+    // Member/invite/presence projections: no email on members, no
+    // token or token hash on listed invites. The invite plaintext
+    // token appears exactly once, in createSpaceInvite's result,
+    // for the owner to share manually (no email service).
+    SpaceMemberInfo: a.customType({
+      spaceId: a.id().required(),
+      userId: a.string().required(),
+      role: a.string().required(),
+      displayName: a.string(),
+      color: a.string(),
+      joinedAt: a.string(),
+    }),
+
+    SpaceInviteInfo: a.customType({
+      inviteId: a.id().required(),
+      spaceId: a.id().required(),
+      email: a.string().required(),
+      role: a.string().required(),
+      expiresAt: a.string().required(),
+      createdAt: a.string().required(),
+      createdBy: a.string().required(),
+    }),
+
+    CreatedSpaceInvite: a.customType({
+      inviteId: a.id().required(),
+      spaceId: a.id().required(),
+      email: a.string().required(),
+      role: a.string().required(),
+      expiresAt: a.string().required(),
+      createdAt: a.string().required(),
+      createdBy: a.string().required(),
+      token: a.string().required(),
+    }),
+
+    RevokedSpaceInvite: a.customType({
+      inviteId: a.id().required(),
+      spaceId: a.id().required(),
+      email: a.string().required(),
+      role: a.string().required(),
+      expiresAt: a.string().required(),
+      createdAt: a.string().required(),
+      createdBy: a.string().required(),
+      revoked: a.boolean().required(),
+    }),
+
+    RemovedSpaceMember: a.customType({
+      spaceId: a.id().required(),
+      userId: a.string().required(),
+      removed: a.boolean().required(),
+    }),
+
+    PresenceInfo: a.customType({
+      spaceId: a.id().required(),
+      userId: a.string().required(),
+      displayName: a.string(),
+      color: a.string(),
+      cursorX: a.float(),
+      cursorY: a.float(),
+      selectedNoteId: a.string(),
+      // ms epoch; Float because it exceeds GraphQL Int range.
+      heartbeatAt: a.float().required(),
+    }),
+
+    PresenceResult: a.customType({
+      throttled: a.boolean().required(),
+      presence: a.ref('PresenceInfo').array().required(),
+    }),
+
+    listSpaceMembers: a
+      .query()
+      .arguments({ spaceId: a.id().required() })
+      .returns(a.ref('SpaceMemberInfo').array())
+      .handler(a.handler.function(collab))
+      .authorization((allow) => [allow.authenticated()]),
+
+    createSpaceInvite: a
+      .mutation()
+      .arguments({
+        spaceId: a.id().required(),
+        email: a.string().required(),
+        role: a.string().required(),
+      })
+      .returns(a.ref('CreatedSpaceInvite'))
+      .handler(a.handler.function(collab))
+      .authorization((allow) => [allow.authenticated()]),
+
+    listSpaceInvites: a
+      .query()
+      .arguments({ spaceId: a.id().required() })
+      .returns(a.ref('SpaceInviteInfo').array())
+      .handler(a.handler.function(collab))
+      .authorization((allow) => [allow.authenticated()]),
+
+    revokeSpaceInvite: a
+      .mutation()
+      .arguments({
+        spaceId: a.id().required(),
+        inviteId: a.id().required(),
+      })
+      .returns(a.ref('RevokedSpaceInvite'))
+      .handler(a.handler.function(collab))
+      .authorization((allow) => [allow.authenticated()]),
+
+    acceptSpaceInvite: a
+      .mutation()
+      .arguments({
+        token: a.string().required(),
+        displayName: a.string(),
+        color: a.string(),
+      })
+      .returns(a.ref('SpaceMemberInfo'))
+      .handler(a.handler.function(collab))
+      .authorization((allow) => [allow.authenticated()]),
+
+    updateSpaceMember: a
+      .mutation()
+      .arguments({
+        spaceId: a.id().required(),
+        userId: a.string().required(),
+        role: a.string(),
+        displayName: a.string(),
+        color: a.string(),
+      })
+      .returns(a.ref('SpaceMemberInfo'))
+      .handler(a.handler.function(collab))
+      .authorization((allow) => [allow.authenticated()]),
+
+    removeSpaceMember: a
+      .mutation()
+      .arguments({
+        spaceId: a.id().required(),
+        userId: a.string().required(),
+      })
+      .returns(a.ref('RemovedSpaceMember'))
+      .handler(a.handler.function(collab))
+      .authorization((allow) => [allow.authenticated()]),
+
+    listPresence: a
+      .query()
+      .arguments({ spaceId: a.id().required() })
+      .returns(a.ref('PresenceInfo').array())
+      .handler(a.handler.function(collab))
+      .authorization((allow) => [allow.authenticated()]),
+
+    heartbeatPresence: a
+      .mutation()
+      .arguments({
+        spaceId: a.id().required(),
+        cursorX: a.float(),
+        cursorY: a.float(),
+        selectedNoteId: a.string(),
+        displayName: a.string(),
+        color: a.string(),
+      })
+      .returns(a.ref('PresenceResult'))
+      .handler(a.handler.function(collab))
+      .authorization((allow) => [allow.authenticated()]),
+
+    // Membership-checked at subscribe time by the JS pipeline
+    // resolver (see header comment); an authenticated-only rule
+    // alone would let any signed-in user subscribe to any spaceId.
+    // SpaceMemberDS is the read-only data source over the raw
+    // SpaceMember table, created in amplify/backend.ts under
+    // exactly this name.
+    onOp: a
+      .subscription()
+      .for(a.ref('appendOps'))
+      .arguments({ spaceId: a.id().required() })
+      .handler([
+        a.handler.custom({
+          dataSource: a.ref('Space'),
+          entry: './on-op-space.js',
+        }),
+        a.handler.custom({
+          dataSource: 'SpaceMemberDS',
+          entry: './on-op-member.js',
+        }),
+      ])
+      .authorization((allow) => [allow.authenticated()]),
 
   });
 // No schema-level authorization (board #660): every model and
