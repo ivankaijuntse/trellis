@@ -723,3 +723,26 @@ content edits ship as a PR here, then the publish step re-runs.
   crash-after-`replaceTokens` retry/unpublish cleanup plus
   orphan search exclusion, in `tests/gardens-backend.test.cjs`
   (30 checks).
+- 2026-12-28 (board #766, Codex + advisory #764 P2s on PR #13):
+  pending-delta overwrite on republish retry + ban GSI gap.
+  Publish now pre-deletes the prior attempt's pending-only
+  postings that neither the committed manifest nor the new
+  snapshot keeps, before overwriting `pendingTokenDeltaJson`:
+  previously a retry that crashed after storing its delta but
+  before `replaceTokens` deleted the committed+pending union
+  orphaned the first crashed attempt's extra postings
+  (unsearchable, but no later retry/unpublish could name
+  them). A failure during the pre-delete leaves the old delta
+  on the row, so cleanup still names every row that may
+  exist, and the stored delta stays within the existing
+  96KiB budget (no union growth). Publisher ban now
+  enumerates the owner's gardens by paging the whole garden
+  scan (handler scan is `ConsistentRead: true`) instead of
+  the eventually-consistent, capped owner-index GSI, so a
+  just-published non-named garden cannot stay guest-visible
+  until the ban is re-run; named slug still included
+  explicitly, already-hidden rows keep their state.
+  Regression checks pin the double-crash retry sequence
+  (retry and unpublish cleanup, no orphans) and ban hiding
+  with an empty owner GSI, in
+  `tests/gardens-backend.test.cjs` (32 checks).

@@ -39,7 +39,11 @@
  * retry (or unpublish) deletes the crashed attempt's postings
  * as well as the committed manifest's, and search only counts
  * postings listed in the garden's committed manifest, so an
- * orphaned posting row is never searchable.
+ * orphaned posting row is never searchable. A retry first
+ * pre-deletes the prior attempt's pending-only postings that
+ * neither the committed manifest nor the new snapshot keeps,
+ * before overwriting the pending delta, so a second crash
+ * after that store cannot orphan the first attempt's rows.
  */
 
 import { createHash } from 'node:crypto';
@@ -616,8 +620,11 @@ export function createGardenService({ store, getSpace, getHeadSeq, now, blocklis
     // committed them, and the old manifest alone would orphan
     // every posting the crashed snapshot added.
     const committedPostings = existing ? parsePostings(existing.tokenPostingsJson) : [];
+    const priorPendingPostings = existing
+      ? parsePostings(existing.pendingTokenDeltaJson)
+      : [];
     const oldPostings = existing
-      ? unionPostings(committedPostings, parsePostings(existing.pendingTokenDeltaJson))
+      ? unionPostings(committedPostings, priorPendingPostings)
       : [];
     // The pending delta stored before replaceTokens is measured
     // against the manifest the row will hold at that moment:
@@ -636,6 +643,17 @@ export function createGardenService({ store, getSpace, getHeadSeq, now, blocklis
       existing ? MAX_PENDING_TOKEN_DELTA_BYTES : Infinity
     );
     const postings = bounded.kept;
+    // Prior pending-only postings this attempt does not keep:
+    // named by neither the committed manifest (which survives
+    // until the final put) nor the new pending delta (kept
+    // postings outside the committed manifest), so overwriting
+    // pendingTokenDeltaJson would drop the only durable record
+    // of them. They are pre-deleted below, before that store.
+    const keptKeys = new Set(postings.map((p) => p.token + '|' + p.postingKey));
+    const stalePriorPending = priorPendingPostings.filter((p) => {
+      const key = p.token + '|' + p.postingKey;
+      return !baseKeys.has(key) && !keptKeys.has(key);
+    });
     garden.tokenPostingsJson = JSON.stringify(
       postings.map((p) => ({ token: p.token, postingKey: p.postingKey }))
     );
@@ -662,6 +680,20 @@ export function createGardenService({ store, getSpace, getHeadSeq, now, blocklis
     // garden row is the commit point for updatedAt/publishedSeq.
     await store.replaceNotes(slug, snapshot.notes);
     await store.replaceEdges(slug, snapshot.edges);
+    // Pre-delete the prior attempt's stale pending-only
+    // postings before overwriting its delta: a crash after the
+    // store below but before replaceTokens deletes the
+    // committed+pending union would otherwise orphan them
+    // (unsearchable via manifest reconciliation, but never
+    // deleted by a later retry/unpublish). A crash or failure
+    // during this delete leaves the old delta on the row, so
+    // the retry/unpublish cleanup still names every row that
+    // may exist; deleting an already-deleted key is a no-op.
+    // These postings are outside the committed manifest, so
+    // removing them cannot change what search returns.
+    if (stalePriorPending.length) {
+      await store.deleteTokens(stalePriorPending);
+    }
     // Persist this attempt's pending delta before touching
     // SearchToken rows (field-only, so a moderation transition
     // that landed during the copy is untouched; a row deleted
@@ -1039,13 +1071,26 @@ export function createGardenService({ store, getSpace, getHeadSeq, now, blocklis
       // The ban is on the publisher, so every published garden
       // the owner has is hidden, not only the named one (the
       // owner's other gardens must not stay guest-visible).
-      // The named slug is always included explicitly: the
-      // owner index is eventually consistent and might not list
-      // a just-published garden yet. Gardens still 'publishing'
-      // are covered by publishGarden's isBanned checks, as
-      // above; already-hidden rows keep their moderation state.
-      const mine = await store.listByOwner(garden.ownerId);
-      const ids = [...new Set([slug, ...mine.map((g) => g.id)])];
+      // Enumeration pages the whole garden scan filtering by
+      // ownerId instead of the owner-index GSI: the GSI is
+      // eventually consistent (a just-published non-named
+      // garden could be missing and stay guest-visible until
+      // the ban is re-run) and capped, while the handler's
+      // scan is strongly consistent. A ban is a rare admin
+      // action, so the full scan is the right trade. The named
+      // slug is still included explicitly. Gardens still
+      // 'publishing' are covered by publishGarden's isBanned
+      // checks, as above; already-hidden rows keep their
+      // moderation state.
+      const ids = new Set([slug]);
+      let startKey;
+      do {
+        const page = await store.listAllGardens(200, startKey);
+        for (const row of page.items || []) {
+          if (row && row.ownerId === garden.ownerId) ids.add(row.id);
+        }
+        startKey = page.nextKey;
+      } while (startKey);
       for (const id of ids) {
         await store.updateGardenStatus(
           id, 'hidden-admin', clock().toISOString(), 'published'

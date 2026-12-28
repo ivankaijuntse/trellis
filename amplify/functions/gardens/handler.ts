@@ -231,11 +231,16 @@ const store = {
     // One scan page; the core pages until nextKey is null, so
     // the moderation list can reach a matching garden anywhere
     // in the table instead of only the first scanned subset.
+    // Strongly consistent: publisher-ban enumeration relies on
+    // this scan seeing a just-published garden that the
+    // eventually-consistent owner-index GSI might not list yet
+    // (board #766); both callers are rare admin actions.
     const page: any = await doc.send(
       new ScanCommand({
         TableName: tables.garden,
         Limit: limit,
         ExclusiveStartKey: startKey,
+        ConsistentRead: true,
       })
     );
     return { items: page.Items || [], nextKey: page.LastEvaluatedKey || null };

@@ -1281,6 +1281,128 @@ async function main() {
     assert.strictEqual(store2._gardens.size, 0);
   });
 
+  await check('crash on retry after pending store: prior pending-only postings are pre-deleted, not orphaned', async () => {
+    // Board #766 sequence, for both cleanup paths: publish A,
+    // republish B crashes after replaceTokens (B's postings
+    // written, named only by the pending delta), then retry C
+    // crashes after storing its own pending delta but before
+    // replaceTokens deletes anything. Overwriting B's delta
+    // without pre-deleting B's stale pending-only postings
+    // would orphan them: no later retry/unpublish could name
+    // them. The fix pre-deletes them before the store.
+    async function crashedRetry() {
+      const { service, store } = makeService();
+      const slug = 'fermentation-garden';
+      await service.publishGarden(OWNER, publishArgs());
+      const replaceTokens = store.replaceTokens.bind(store);
+      let mode = 'crash-after';
+      store.replaceTokens = async (gardenId, postings, oldPostings) => {
+        if (mode === 'crash-before') {
+          throw new Error('simulated crash before replaceTokens');
+        }
+        await replaceTokens(gardenId, postings, oldPostings);
+        if (mode === 'crash-after') {
+          throw new Error('simulated crash after replaceTokens');
+        }
+      };
+      const snapshotB = snapshot();
+      snapshotB.notes['note-1'].title = 'Pickling basics';
+      await assert.rejects(
+        service.publishGarden(
+          OWNER,
+          publishArgs({ title: 'Pickling Garden', blurb: 'Vinegar notes', snapshot: snapshotB })
+        ),
+        /simulated crash after replaceTokens/
+      );
+      assert.ok(
+        [...store._tokens.values()].some((p) => p.token === 'vinegar'),
+        'crashed attempt B postings physically exist'
+      );
+      mode = 'crash-before';
+      const snapshotC = snapshot();
+      snapshotC.notes['note-1'].title = 'Miso basics';
+      await assert.rejects(
+        service.publishGarden(
+          OWNER,
+          publishArgs({ title: 'Miso Garden', blurb: 'Miso notes', snapshot: snapshotC })
+        ),
+        /simulated crash before replaceTokens/
+      );
+      const row = store._gardens.get(slug);
+      assert.ok(
+        row.pendingTokenDeltaJson.includes('miso'),
+        'retry C pending delta was stored before the crash'
+      );
+      assert.ok(
+        !row.pendingTokenDeltaJson.includes('vinegar'),
+        'prior pending delta was overwritten'
+      );
+      assert.ok(
+        ![...store._tokens.values()].some(
+          (p) => p.token === 'vinegar' || p.token === 'pickling'
+        ),
+        'prior pending-only postings were pre-deleted, not orphaned'
+      );
+      mode = 'ok';
+      return { service, store, slug };
+    }
+    // Retry with a fourth snapshot completes with no orphans.
+    {
+      const { service, store, slug } = await crashedRetry();
+      const snapshotD = snapshot();
+      snapshotD.notes['note-1'].title = 'Tempeh basics';
+      await service.publishGarden(
+        OWNER,
+        publishArgs({ title: 'Tempeh Garden', blurb: 'Tempeh notes', snapshot: snapshotD })
+      );
+      const row = store._gardens.get(slug);
+      assert.strictEqual(row.pendingTokenDeltaJson, '[]', 'pending cleared on commit');
+      const manifestKeys = new Set(
+        JSON.parse(row.tokenPostingsJson).map((p) => p.token + '|' + p.postingKey)
+      );
+      for (const key of store._tokens.keys()) {
+        assert.ok(manifestKeys.has(key), 'no orphan posting remains: ' + key);
+      }
+      assert.strictEqual(store._tokens.size, manifestKeys.size);
+      assert.strictEqual((await service.searchGardens({ q: 'tempeh' })).length, 1);
+      for (const q of ['vinegar', 'pickling', 'miso', 'kraut']) {
+        assert.deepStrictEqual(await service.searchGardens({ q }), [], q);
+      }
+    }
+    // Unpublish after the same double crash deletes everything.
+    {
+      const { service, store, slug } = await crashedRetry();
+      const result = await service.unpublishGarden(OWNER, { slug });
+      assert.strictEqual(result.deleted, true);
+      assert.strictEqual(store._tokens.size, 0, 'no crashed postings survive unpublish');
+      assert.strictEqual(store._gardens.size, 0);
+    }
+  });
+
+  await check('publisher ban enumerates by scan, not the eventually-consistent owner GSI', async () => {
+    const { service, store } = makeService();
+    await service.publishGarden(OWNER, publishArgs());
+    await service.publishGarden(
+      OWNER,
+      publishArgs({ slug: 'second-garden', title: 'Second Garden' })
+    );
+    // Simulate owner-index GSI lag/cap: it lists nothing, as if
+    // the second garden was just published. Ban enumeration
+    // must still hide it (board #766 advisory P2).
+    store.listByOwner = async () => [];
+    const banned = await service.adminSetPublisherBan(ADMIN, {
+      slug: 'fermentation-garden', banned: true,
+    });
+    assert.strictEqual(banned.status, 'hidden-admin');
+    for (const slug of ['fermentation-garden', 'second-garden']) {
+      assert.strictEqual(
+        store._gardens.get(slug).status, 'hidden-admin',
+        slug + ' hidden despite empty owner GSI'
+      );
+    }
+    assert.deepStrictEqual(await service.browseGardens({}), []);
+  });
+
   await check('schema pins: guest only on public garden ops, no API key, Admins group', () => {
     const read = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
     const data = read('amplify/data/resource.ts');
@@ -1325,6 +1447,14 @@ async function main() {
     assert.ok(
       !handler.includes("KeyConditionExpression: 'token = :token'"),
       'no unaliased reserved-word token key condition'
+    );
+    // Ban enumeration pages this scan (board #766): it must be
+    // strongly consistent, or a just-published garden the
+    // owner-index GSI has not caught up with could stay
+    // guest-visible after its publisher is banned.
+    assert.ok(
+      /ScanCommand\(\{[^}]*ConsistentRead: true/.test(handler),
+      'garden scan is strongly consistent for ban enumeration'
     );
     assert.ok(!handler.includes('publicApiKey'));
   });
