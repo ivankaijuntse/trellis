@@ -406,6 +406,19 @@ function sha256(text) {
   return createHash('sha256').update(text).digest('hex');
 }
 
+// AppSync reports identity.sourceIp as an array for
+// identity-pool IAM (guest) requests; only the last entry is
+// the observed peer (earlier entries can be client-controlled
+// forwarded-for values). The handler normalizes before calling
+// in, and this repeats it so a raw array can never reach
+// sha256 (which throws on non-strings) or mint a reporter
+// identity from a spoofable earlier entry. Missing/empty/
+// non-string is '' — one shared bucket.
+function normalizeCallerIp(ip) {
+  const last = Array.isArray(ip) ? ip[ip.length - 1] : ip;
+  return typeof last === 'string' ? last : '';
+}
+
 function isAdmin(caller) {
   return Boolean(caller && Array.isArray(caller.groups) && caller.groups.includes('Admins'));
 }
@@ -425,7 +438,9 @@ function requireAdmin(caller) {
  *     -> bool updated (touches only status/browseKey/updatedAt;
  *     expectedStatus, when given, must still match),
  *   deleteGarden(id),
- *   listPublished(limit), listByOwner(ownerId), listAllGardens(limit),
+ *   listPublished(limit), listByOwner(ownerId),
+ *   listAllGardens(limit, startKey?) -> { items, nextKey }
+ *     (one scan page; nextKey null when the scan is done),
  *   replaceNotes(gardenId, notes), listNotes(gardenId), deleteNotes(gardenId),
  *   replaceEdges(gardenId, edges), listEdges(gardenId), deleteEdges(gardenId),
  *   replaceTokens(gardenId, postings, oldPostings), deleteTokens(postings),
@@ -731,7 +746,7 @@ export function createGardenService({ store, getSpace, getHeadSeq, now, blocklis
     if (caller && caller.userId) {
       reporterKey = 'user:' + sha256(caller.userId);
     } else {
-      reporterKey = 'guest:' + sha256(caller && caller.ip ? caller.ip : '');
+      reporterKey = 'guest:' + sha256(normalizeCallerIp(caller && caller.ip));
     }
     const at = clock();
     const dayStart = at.toISOString().slice(0, 10) + 'T00:00:00.000Z';
@@ -779,13 +794,28 @@ export function createGardenService({ store, getSpace, getHeadSeq, now, blocklis
 
   async function adminListGardens(caller, { status, limit } = {}) {
     requireAdmin(caller);
-    const gardens = await store.listAllGardens(200);
-    const filtered = gardens
-      .filter((g) => !status || g.status === status)
-      .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))
-      .slice(0, clampLimit(limit, 50, 100));
+    const wanted = clampLimit(limit, 50, 100);
+    // Page the whole scan (200 evaluated per page), filtering
+    // as we go: a matching garden anywhere in the table reaches
+    // the moderation queue, not only one inside the first 200
+    // scanned rows. Only the newest `wanted` matches are kept —
+    // a match discarded for ranking below `wanted` newer ones
+    // can never re-enter the final top-`wanted` — so the result
+    // keeps the existing newest-first limit semantics without
+    // holding the whole table.
+    let kept = [];
+    let startKey;
+    do {
+      const page = await store.listAllGardens(200, startKey);
+      for (const garden of page.items || []) {
+        if (!status || garden.status === status) kept.push(garden);
+      }
+      kept.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+      kept = kept.slice(0, wanted);
+      startKey = page.nextKey;
+    } while (startKey);
     const out = [];
-    for (const garden of filtered) out.push(await adminGardenView(garden));
+    for (const garden of kept) out.push(await adminGardenView(garden));
     return out;
   }
 
@@ -794,14 +824,32 @@ export function createGardenService({ store, getSpace, getHeadSeq, now, blocklis
     validateSlug(slug);
     const garden = await store.getGarden(slug);
     if (!garden) throw codedError('NOT_FOUND', 'no such garden');
-    // Field-only transition: a republish landing between the
-    // read above and this write keeps its new manifest/title;
-    // only the moderation fields change. A row deleted in the
-    // window is not resurrected.
+    if (
+      status === 'published' &&
+      garden.status !== 'hidden-auto' &&
+      garden.status !== 'hidden-admin'
+    ) {
+      // Restore is only for a moderation-hidden garden. A
+      // transitional 'publishing'/'unpublishing' row may hold a
+      // partially written/deleted snapshot; flipping it back to
+      // published would re-expose that incomplete copy.
+      throw codedError('CONFLICT', 'only a hidden garden can be restored');
+    }
+    // Field-only transition conditioned on the status just
+    // read: a republish landing between the read above and this
+    // write keeps its new manifest/title (its status is
+    // unchanged), while a status change in the window — e.g. an
+    // unpublish starting after a restore read 'hidden-auto' —
+    // fails the condition instead of being overwritten back to
+    // published. A row deleted in the window is not resurrected.
     const updated = await store.updateGardenStatus(
-      slug, status, clock().toISOString()
+      slug, status, clock().toISOString(), garden.status
     );
-    if (!updated) throw codedError('NOT_FOUND', 'no such garden');
+    if (!updated) {
+      const current = await store.getGarden(slug);
+      if (!current) throw codedError('NOT_FOUND', 'no such garden');
+      throw codedError('CONFLICT', 'garden status changed; retry');
+    }
     if (status === 'published') {
       // Restore clears reports: the garden starts clean instead
       // of re-hiding on the next single report.

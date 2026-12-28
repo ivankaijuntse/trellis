@@ -650,3 +650,31 @@ content edits ship as a PR here, then the publish step re-runs.
   shared bucket, and unpublish failure staying non-public
   until the retry completes, in
   `tests/gardens-backend.test.cjs` (24 checks).
+- 2026-12-28 (board #757, Codex P1+P2 + advisory #756 P2 on
+  PR #12): guest `sourceIp`, restore guard, moderation
+  pagination. AppSync reports `identity.sourceIp` as an array
+  for identity-pool IAM guest requests; `callerFromEvent` now
+  normalizes it to the final entry only (earlier entries can be
+  client-controlled forwarded-for values; plain string still
+  accepted, missing/empty/non-string is the shared no-IP
+  bucket, never a forwarded-header fallback), and
+  gardens-core repeats the normalization before hashing so a
+  raw array can never throw in `reportGarden` or mint a
+  reporter from a spoofable entry. `adminRestoreGarden` only
+  restores `hidden-auto`/`hidden-admin` rows: a transitional
+  `publishing`/`unpublishing` (or already `published`) row is
+  refused with `CONFLICT`, and the field-only transition is
+  conditioned on the status just read, so an unpublish
+  starting mid-restore wins instead of a partially deleted
+  snapshot being re-published. `adminListGardens` pages the
+  whole garden scan (`listAllGardens(limit, startKey)` ->
+  `{items, nextKey}`, 200 evaluated per page) filtering as it
+  goes and keeping only the newest `limit` matches, so a
+  hidden garden beyond the first 200 scanned rows still
+  reaches the moderation queue with the existing
+  newest-first limit semantics. Regression checks pin array
+  sourceIp dedupe (rotating earlier entries, string-form
+  match, empty-array shared bucket), restore rejecting
+  publishing/unpublishing/published incl. a mid-restore flip,
+  and a moderation match beyond 200 rows, in
+  `tests/gardens-backend.test.cjs` (27 checks).

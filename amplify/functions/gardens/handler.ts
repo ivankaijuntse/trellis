@@ -204,21 +204,18 @@ const store = {
       100
     );
   },
-  async listAllGardens(limit: number) {
-    const items: any[] = [];
-    let startKey: any;
-    do {
-      const page: any = await doc.send(
-        new ScanCommand({
-          TableName: tables.garden,
-          Limit: limit - items.length,
-          ExclusiveStartKey: startKey,
-        })
-      );
-      items.push(...(page.Items || []));
-      startKey = page.LastEvaluatedKey;
-    } while (startKey && items.length < limit);
-    return items;
+  async listAllGardens(limit: number, startKey?: any) {
+    // One scan page; the core pages until nextKey is null, so
+    // the moderation list can reach a matching garden anywhere
+    // in the table instead of only the first scanned subset.
+    const page: any = await doc.send(
+      new ScanCommand({
+        TableName: tables.garden,
+        Limit: limit,
+        ExclusiveStartKey: startKey,
+      })
+    );
+    return { items: page.Items || [], nextKey: page.LastEvaluatedKey || null };
   },
   replaceNotes(gardenId: string, notes: any[]) {
     return replaceChildren(tables.gardenNote, gardenId, 'noteId', notes, (note) => ({
@@ -421,6 +418,11 @@ const service = createGardenService({
     .filter(Boolean),
 });
 
+function normalizeSourceIp(sourceIp: any): string {
+  const ip = Array.isArray(sourceIp) ? sourceIp[sourceIp.length - 1] : sourceIp;
+  return typeof ip === 'string' ? ip : '';
+}
+
 function callerFromEvent(event: any) {
   const identity = (event && event.identity) || {};
   const claims = identity.claims || {};
@@ -436,9 +438,14 @@ function callerFromEvent(event: any) {
     // AppSync-observed source IP only. x-forwarded-for is
     // client-spoofable, so it is never consulted: a guest
     // reporter identity must not be mintable by spoofing a
-    // header. Missing sourceIp stays '' (one shared bucket in
-    // the core), never a forwarded-header fallback.
-    ip: identity.sourceIp || '',
+    // header. For identity-pool IAM (guest) requests AppSync
+    // reports sourceIp as an array (the forwarded chain); only
+    // the last entry is the observed peer — earlier entries can
+    // be client-controlled — so normalize to that final string.
+    // A plain string is accepted as-is; missing/empty/non-string
+    // stays '' (one shared bucket in the core), never a
+    // forwarded-header fallback.
+    ip: normalizeSourceIp(identity.sourceIp),
   };
 }
 

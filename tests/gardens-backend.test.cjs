@@ -76,8 +76,14 @@ function makeStore() {
     async listByOwner(ownerId) {
       return [...gardens.values()].filter((g) => g.ownerId === ownerId).map(clone);
     },
-    async listAllGardens(limit) {
-      return [...gardens.values()].slice(0, limit).map(clone);
+    async listAllGardens(limit, startKey) {
+      // One scan page in insertion (scan) order; startKey is the
+      // offset the previous page returned as nextKey.
+      const all = [...gardens.values()];
+      const offset = startKey || 0;
+      const items = all.slice(offset, offset + limit).map(clone);
+      const next = offset + items.length;
+      return { items, nextKey: next < all.length ? next : null };
     },
     async replaceNotes(gardenId, rows) {
       notes.set(gardenId, clone(rows));
@@ -921,6 +927,125 @@ async function main() {
     await assert.rejects(service.getGarden(GUEST, { slug }), /no such garden/);
   });
 
+  await check('array sourceIp guest report keys on the last entry only and dedupes', async () => {
+    const { service } = makeService();
+    await service.publishGarden(OWNER, publishArgs());
+    const slug = 'fermentation-garden';
+    // Identity-pool IAM guest identity: sourceIp is the forwarded
+    // chain array. Earlier entries are client-controllable, so
+    // rotating them must not mint a new reporter; only the final
+    // observed IP counts (and hashing the raw array must not throw).
+    let result = await service.reportGarden(
+      { ...GUEST, ip: ['198.51.100.1', '203.0.113.7'] },
+      { slug, reason: 'spam' }
+    );
+    assert.strictEqual(result.reportCount, 1);
+    result = await service.reportGarden(
+      { ...GUEST, ip: ['10.0.0.9', '192.0.2.55', '203.0.113.7'] },
+      { slug, reason: 'spam' }
+    );
+    assert.strictEqual(result.reportCount, 1, 'same last sourceIp dedupes');
+    // The plain-string form of the same IP is the same reporter.
+    result = await service.reportGarden(GUEST, { slug, reason: 'spam' });
+    assert.strictEqual(result.reportCount, 1, 'string form matches array form');
+    // A different final entry is a different reporter.
+    result = await service.reportGarden(
+      { ...GUEST, ip: ['203.0.113.7', '203.0.113.8'] },
+      { slug, reason: 'spam' }
+    );
+    assert.strictEqual(result.reportCount, 2);
+    assert.strictEqual(result.autoHidden, false);
+    // Empty/non-string arrays are the shared no-IP bucket.
+    const { service: service2 } = makeService();
+    await service2.publishGarden(OWNER, publishArgs());
+    result = await service2.reportGarden({ ...GUEST, ip: [] }, { slug, reason: 'spam' });
+    assert.strictEqual(result.reportCount, 1);
+    result = await service2.reportGarden({ ...GUEST, ip: [null] }, { slug, reason: 'spam' });
+    assert.strictEqual(result.reportCount, 1, 'empty sourceIp shares the no-IP bucket');
+    result = await service2.reportGarden({ ...GUEST, ip: '' }, { slug, reason: 'spam' });
+    assert.strictEqual(result.reportCount, 1);
+  });
+
+  await check('admin restore rejects transitional/published rows, incl. a mid-restore flip', async () => {
+    const { service, store } = makeService();
+    await service.publishGarden(OWNER, publishArgs());
+    const slug = 'fermentation-garden';
+    // Already published: nothing to restore.
+    await assert.rejects(service.adminRestoreGarden(ADMIN, { slug }), /only a hidden/);
+    assert.strictEqual(store._gardens.get(slug).status, 'published');
+    for (const transitional of ['publishing', 'unpublishing']) {
+      const row = store._gardens.get(slug);
+      row.status = transitional;
+      row.browseKey = 'hidden';
+      await assert.rejects(
+        service.adminRestoreGarden(ADMIN, { slug }),
+        /only a hidden/,
+        transitional + ' must not be restored'
+      );
+      assert.strictEqual(
+        store._gardens.get(slug).status, transitional,
+        transitional + ' row is left untouched'
+      );
+      assert.deepStrictEqual(await service.browseGardens({}), []);
+    }
+    // Race: restore reads 'hidden-auto', then an unpublish flips
+    // the row to 'unpublishing' before the restore write. The
+    // conditional write must lose instead of re-publishing a
+    // partially deleted snapshot.
+    const row = store._gardens.get(slug);
+    row.status = 'hidden-auto';
+    row.browseKey = 'hidden';
+    const update = store.updateGardenStatus.bind(store);
+    let flipped = false;
+    store.updateGardenStatus = async (id, status, updatedAt, expectedStatus) => {
+      if (!flipped) {
+        flipped = true;
+        store._gardens.get(id).status = 'unpublishing';
+      }
+      return update(id, status, updatedAt, expectedStatus);
+    };
+    await assert.rejects(service.adminRestoreGarden(ADMIN, { slug }), /status changed/);
+    assert.strictEqual(store._gardens.get(slug).status, 'unpublishing');
+    assert.deepStrictEqual(await service.browseGardens({}), []);
+    // A genuinely hidden garden still restores.
+    store.updateGardenStatus = update;
+    store._gardens.get(slug).status = 'hidden-admin';
+    const restored = await service.adminRestoreGarden(ADMIN, { slug });
+    assert.strictEqual(restored.status, 'published');
+  });
+
+  await check('admin list pages the whole scan: match beyond first 200, limit stays newest-first', async () => {
+    const { service, store } = makeService();
+    const seed = (id, status, updatedAt) => store._gardens.set(id, {
+      id, slug: id, spaceId: 'space-1', ownerId: 'sub-owner',
+      title: id, blurb: '', displayName: 'Kai', tags: [], rootId: null,
+      noteCount: 1, edgeCount: 0, publishedSeq: 1,
+      publishedAt: updatedAt, updatedAt, status,
+      browseKey: status === 'published' ? 'published' : 'hidden',
+      tokenPostingsJson: '[]',
+    });
+    // 205 published rows fill the first scan page(s); the
+    // moderation matches sit beyond them in scan order.
+    for (let i = 0; i < 205; i += 1) {
+      seed('filler-' + String(i).padStart(3, '0'), 'published',
+        '2026-12-28T10:' + String(i % 60).padStart(2, '0') + ':00.000Z');
+    }
+    seed('hidden-old', 'hidden-auto', '2026-12-28T11:00:00.000Z');
+    seed('hidden-new', 'hidden-auto', '2026-12-28T11:02:00.000Z');
+    seed('hidden-mid', 'hidden-auto', '2026-12-28T11:01:00.000Z');
+    const listed = await service.adminListGardens(ADMIN, { status: 'hidden-auto' });
+    assert.deepStrictEqual(
+      listed.map((g) => g.slug),
+      ['hidden-new', 'hidden-mid', 'hidden-old'],
+      'every hidden-auto garden reaches the queue, newest first'
+    );
+    // Existing limit semantics survive pagination.
+    const limited = await service.adminListGardens(ADMIN, { status: 'hidden-auto', limit: 2 });
+    assert.deepStrictEqual(limited.map((g) => g.slug), ['hidden-new', 'hidden-mid']);
+    const all = await service.adminListGardens(ADMIN, { limit: 3 });
+    assert.deepStrictEqual(all.map((g) => g.slug), ['hidden-new', 'hidden-mid', 'hidden-old']);
+  });
+
   await check('schema pins: guest only on public garden ops, no API key, Admins group', () => {
     const read = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
     const data = read('amplify/data/resource.ts');
@@ -939,6 +1064,10 @@ async function main() {
     assert.ok(handler.includes('putGardenIfUnchanged'), 'publish put is conditional');
     assert.ok(handler.includes('updateGardenStatus'), 'moderation writes are field-only updates');
     assert.ok(handler.includes('identity.sourceIp'), 'guest IP is the AppSync-observed sourceIp');
+    assert.ok(
+      handler.includes('Array.isArray(sourceIp)'),
+      'array sourceIp (guest IAM) is normalized to its last entry'
+    );
     assert.ok(!handler.includes("headers['x-forwarded-for']"), 'spoofable forwarded header is never consulted');
     assert.ok(!handler.includes('X-Forwarded-For'), 'spoofable forwarded header is never consulted');
     assert.ok(!handler.includes('async putGarden('), 'no unconditional full-row garden put');
