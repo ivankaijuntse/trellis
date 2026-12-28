@@ -1111,3 +1111,27 @@ content edits ship as a PR here, then the publish step re-runs.
   throttle/expiry unchanged. `tests/collab.test.cjs` pins all
   three. No AWS deploy; Tier B re-review #798 + fresh Codex
   review owed on the new head.
+- 2026-12-28 (board #820): collab frontend Codex P2 fixes on
+  PR #21 — `renderPresence` cleanup now removes every
+  `.collab-selection-tag` in the notes container before
+  repainting (two collaborators selecting the same note stack
+  two tags on one card; removing only the first leaked a stale
+  tag per repaint, unbounded DOM with labels outliving their
+  owners); known membership is revalidated every 15s
+  (`MEMBERS_REVALIDATE_MS`, same throttled schedule as the
+  me-less retry, backoff on failure, paused while the tab is
+  hidden, in-flight calls coalesced so ticks never stack
+  overlapping members() calls) so an owner role
+  change reaches an open client without a space switch —
+  promoted viewer unlocks, demoted editor goes read-only.
+  Unchanged revalidation does not re-render (half-typed invite
+  email/focus survive); signed-out/forbidden on revalidation
+  clears the cached `me`/role and retries, transient failures
+  keep the known role and panel. Viewer guard, invite-link
+  persistence, sign-in retry, presence throttle/expiry
+  unchanged. `tests/collab.test.cjs` pins both (two selectors
+  on one note repainted repeatedly leave exactly the current
+  tags, then none after leave; viewer->editor->viewer picked
+  up on tick, throttled between intervals; unchanged
+  revalidation preserves invite input). No AWS deploy; Tier B
+  re-review #798 + fresh Codex review owed on the new head.

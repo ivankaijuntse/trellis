@@ -59,6 +59,7 @@
   var PRESENCE_FADE_MS = 10000;
   var HEARTBEAT_MIN_MS = 2000;
   var POLL_MS = 3000;
+  var MEMBERS_REVALIDATE_MS = 15000;
   var MAX_DISPLAY_NAME = 60;
   var MAX_EMAIL = 254;
   var STUB_KEY = 'trellis.collab.stub.v1';
@@ -749,7 +750,11 @@
                              // space switch / next invite)
       membersFailures: 0,    // consecutive members() failures
                              // or me-less loads, for retry
-      membersRetryAt: 0,     // next membership retry time
+      membersRetryAt: 0,     // next membership retry/revalidate
+      membersInFlight: false, // a members() call is running;
+                             // ticks must not stack another
+      membersPending: false, // refresh requested while in
+                             // flight; run once more on settle
       acceptEmail: '',       // half-typed invite-accept email,
                              // kept across retry re-renders
     };
@@ -819,7 +824,12 @@
     // has not synced yet), retry membership with capped
     // backoff: signing in via the Sync panel changes neither
     // the space nor the rail, so nothing else would re-ask,
-    // and heartbeat/poll early-return without `me`.
+    // and heartbeat/poll early-return without `me`. Once `me`
+    // is known, revalidate on the same schedule (every
+    // MEMBERS_REVALIDATE_MS) so an owner role change reaches
+    // an open client without a space switch: a promoted
+    // viewer must not stay read-only, nor a demoted editor
+    // keep editing optimistically until backend refusal.
     function scheduleMembersRetry() {
       state.membersFailures += 1;
       var delay = Math.min(30000,
@@ -827,7 +837,8 @@
       state.membersRetryAt = Date.now() + delay;
     }
     function maybeRetryMembers() {
-      if (!state.spaceId || state.me) return;
+      if (!state.spaceId || doc.hidden) return;
+      if (state.membersInFlight) return;
       if (Date.now() < state.membersRetryAt) return;
       // Push the next attempt out first so the 1s tick cannot
       // stack overlapping members() calls while one is in
@@ -840,16 +851,37 @@
       var spaceId = state.spaceId;
       var generation = state.generation;
       if (!spaceId) return Promise.resolve();
+      if (state.membersInFlight) {
+        // Never stack members() calls (a slow one outliving
+        // the tick guard could land stale after a fresher
+        // one); coalesce into one follow-up on settle, which
+        // re-reads the then-current space/generation.
+        state.membersPending = true;
+        return Promise.resolve();
+      }
+      state.membersInFlight = true;
       return transportReady.then(function (t) {
         return t.members(spaceId);
       }).then(function (result) {
         if (generation !== state.generation) return;
+        var hadMe = !!state.me;
+        var signature = function (me, members) {
+          return JSON.stringify([me, members].map(function (part) {
+            return Array.isArray(part) ? part.map(function (m) {
+              return [m.userId, m.role, m.displayName, m.color];
+            }) : (part && [part.userId, part.role,
+              part.displayName, part.color]);
+          }));
+        };
+        var changed = signature(state.me, state.members) !==
+          signature(result.me, result.members);
         state.me = result.me;
         state.members = result.members;
         state.failures = 0;
         if (result.me) {
           state.membersFailures = 0;
-          state.membersRetryAt = 0;
+          state.membersRetryAt =
+            Date.now() + MEMBERS_REVALIDATE_MS;
         } else {
           // Signed in but no member row yet (e.g. the space
           // has never synced): keep retrying so the first
@@ -857,8 +889,14 @@
           scheduleMembersRetry();
         }
         applyViewerGuard();
-        renderView();
-        if (canManage(myRole())) return refreshInvites();
+        // Periodic revalidation with no change must not
+        // re-render: that would wipe a half-typed invite
+        // email / focus every interval. First load (no prior
+        // `me`) always renders.
+        if (!hadMe || changed) {
+          renderView();
+          if (canManage(myRole())) return refreshInvites();
+        }
       }).catch(function (err) {
         if (generation !== state.generation) return;
         if (transport && transport.live && isSchemaMissingError(err)) {
@@ -870,9 +908,29 @@
             'Demo mode: the collaboration backend is not deployed ' +
             'yet, so members and invites below run against a ' +
             'local stub — invite links only work on this device.');
+          state.membersInFlight = false;
           return refreshMembers();
         }
         scheduleMembersRetry();
+        var staleMe = !!state.me && err &&
+          (err.code === 'SIGNED_OUT' ||
+            /FORBIDDEN|NOT_FOUND|not a member/i
+              .test((err.code || '') + ' ' + (err.message || '')));
+        if (staleMe) {
+          // Signed out, or removed from the space, since `me`
+          // was loaded: the cached role is no longer true.
+          // Clear it; the retry schedule above restores it if
+          // this was transient. Backend refusal remains the
+          // enforcement wall for a removed member's local copy.
+          state.me = null;
+          state.members = [];
+          applyViewerGuard();
+        } else if (state.me) {
+          // Transient revalidation failure: keep the known
+          // role and panel (no re-render wiping input) and
+          // retry on the backoff schedule.
+          return;
+        }
         if (err && err.code === 'SIGNED_OUT') {
           setStatus('Sign in (Sync panel) to see members, ' +
             'presence and invites for this space.');
@@ -887,6 +945,12 @@
             ((err && err.message) || err));
         }
         renderView();
+      }).then(function () {
+        state.membersInFlight = false;
+        if (state.membersPending) {
+          state.membersPending = false;
+          return refreshMembers();
+        }
       });
     }
 
@@ -1241,9 +1305,14 @@
           .forEach(function (card) {
             card.classList.remove('collab-selected');
             card.style.removeProperty('--collab-color');
-            var tag = card.querySelector('.collab-selection-tag');
-            if (tag) tag.remove();
           });
+        // Remove every selection tag, not one per card: two
+        // collaborators selecting the same note stack two tags
+        // on it, and removing only the first leaks a stale
+        // tag (unbounded DOM, labels outliving their owners)
+        // on every repaint.
+        notes.querySelectorAll('.collab-selection-tag')
+          .forEach(function (tag) { tag.remove(); });
       }
       state.presence.forEach(function (person) {
         if (person.x != null && person.y != null) {
@@ -1480,6 +1549,7 @@
     PRESENCE_TTL_MS: PRESENCE_TTL_MS,
     HEARTBEAT_MIN_MS: HEARTBEAT_MIN_MS,
     POLL_MS: POLL_MS,
+    MEMBERS_REVALIDATE_MS: MEMBERS_REVALIDATE_MS,
     VIEWER_DISABLED: VIEWER_DISABLED,
     QUERIES: QUERIES,
     sanitizeDisplayName: sanitizeDisplayName,

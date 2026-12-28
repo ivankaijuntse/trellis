@@ -599,11 +599,11 @@ async function main() {
             inviteId: 'i1', token: 'tok-123', email, role: inviteRole,
           });
         },
-        heartbeat: () => Promise.resolve([{
+        heartbeat: overrides.heartbeat || (() => Promise.resolve([{
           userId: 'u2', displayName: 'Ada', color: 'clay',
           x: 30, y: 40, selectedNoteId: overrides.presenceNoteId || 'n1',
           updatedAt: Date.now(),
-        }]),
+        }])),
         opsSince: () => Promise.resolve(
           { ops: [], headSeq: 0, hasMore: false }),
       };
@@ -717,6 +717,113 @@ async function main() {
     assert.strictEqual(memberCalls, 2, 'tick retried members()');
     assert.ok(retry.collabRoot.textContent.includes('Invite by email'),
       'membership picked up without space switch/reload');
+
+    // Two collaborators selecting the same note: repainting
+    // presence must leave exactly the current tags, not leak
+    // one stale tag per repaint (board #820 P2: cleanup
+    // removed only the first tag per card).
+    let selectors = [
+      { userId: 'u2', displayName: 'Ada', color: 'clay',
+        x: 30, y: 40, selectedNoteId: 'n1', updatedAt: Date.now() },
+      { userId: 'u3', displayName: 'Ben', color: 'dew',
+        x: 50, y: 60, selectedNoteId: 'n1', updatedAt: Date.now() },
+    ];
+    const duo = await bootMount('editor', {
+      heartbeat: () => Promise.resolve(selectors.map((person) =>
+        ({ ...person, updatedAt: Date.now() }))),
+    });
+    for (let repaint = 0; repaint < 4; repaint += 1) {
+      duo.mounted.state.lastHeartbeatAt = 0; // throttle elapsed
+      duo.tick();
+      await flush();
+      const tags = duo.card.querySelectorAll('.collab-selection-tag');
+      assert.strictEqual(tags.length, 2,
+        `repaint ${repaint}: exactly the two current tags`);
+      assert.deepStrictEqual(tags.map((t) => t.textContent),
+        ['Ada', 'Ben']);
+    }
+    selectors = []; // both collaborators leave
+    duo.mounted.state.lastHeartbeatAt = 0;
+    duo.tick();
+    await flush();
+    assert.strictEqual(
+      duo.card.querySelectorAll('.collab-selection-tag').length, 0,
+      'no stale selection tags after collaborators leave');
+    assert.ok(!duo.card.classList.contains('collab-selected'));
+
+    // Owner role change reaches an open client without a
+    // space switch (board #820 P2: maybeRetryMembers used to
+    // early-return once `me` was set, so a promoted viewer
+    // stayed read-only and a demoted editor kept editing).
+    let currentRole = 'viewer';
+    let revalidateCalls = 0;
+    const promoted = await bootMount('viewer', {
+      members: () => {
+        revalidateCalls += 1;
+        return Promise.resolve(Collab.normalizeMembers({
+          me: { userId: 'me', role: currentRole,
+            displayName: 'Me', color: 'leaf' },
+          members: [
+            { userId: 'me', role: currentRole,
+              displayName: 'Me', color: 'leaf' },
+          ],
+        }));
+      },
+    });
+    assert.strictEqual(promoted.title.readOnly, true);
+    assert.ok(promoted.mounted.state.membersRetryAt > Date.now(),
+      'known membership schedules periodic revalidation');
+    promoted.tick(); // interval not elapsed: no stacked call
+    await flush();
+    assert.strictEqual(revalidateCalls, 1,
+      'revalidation is throttled, not per-tick');
+    currentRole = 'editor'; // owner promotes us
+    promoted.mounted.state.membersRetryAt = 0; // interval elapsed
+    promoted.tick();
+    await flush();
+    assert.strictEqual(revalidateCalls, 2, 'tick revalidated members()');
+    assert.strictEqual(promoted.mounted.state.me.role, 'editor');
+    assert.strictEqual(promoted.title.readOnly, false,
+      'promoted viewer can edit without a space switch');
+    assert.strictEqual(promoted.addNote.hidden, false);
+    assert.ok(!promoted.collabRoot.textContent.includes('read-only'));
+    currentRole = 'viewer'; // owner demotes us back
+    promoted.mounted.state.membersRetryAt = 0;
+    promoted.tick();
+    await flush();
+    assert.strictEqual(promoted.title.readOnly, true,
+      'demoted editor is read-only without a space switch');
+    assert.ok(promoted.collabRoot.textContent.includes('read-only'));
+    // Hidden tab: no revalidation traffic; picked up on return.
+    currentRole = 'editor';
+    promoted.doc.hidden = true;
+    promoted.mounted.state.membersRetryAt = 0;
+    promoted.tick();
+    await flush();
+    assert.strictEqual(promoted.mounted.state.me.role, 'viewer',
+      'hidden tab does not revalidate');
+    promoted.doc.hidden = false;
+    promoted.tick();
+    await flush();
+    assert.strictEqual(promoted.mounted.state.me.role, 'editor',
+      'revalidation resumes when tab visible again');
+
+    // Unchanged revalidation must not re-render the panel and
+    // wipe a half-typed invite email.
+    const steady = await bootMount('owner');
+    steady.tick(); // settle presence render first
+    await flush();
+    const steadyEmail = steady.collabRoot.querySelectorAll('input')
+      .find((n) => n.type === 'email');
+    steadyEmail.value = 'half-typed@example.com';
+    steady.mounted.state.membersRetryAt = 0;
+    steady.tick();
+    await flush();
+    assert.strictEqual(
+      steady.collabRoot.querySelectorAll('input')
+        .find((n) => n.type === 'email').value,
+      'half-typed@example.com',
+      'unchanged revalidation preserves invite input');
 
     // Backslash/quote-bearing presence note id matches by
     // dataset scan instead of throwing in querySelector.
