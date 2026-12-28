@@ -101,20 +101,52 @@ const store = {
       new DeleteCommand({ TableName: tables.member, Key: { spaceId, userId } })
     );
   },
-  async createInvite(row: any) {
+  async createInvite(row: any, canonical: any) {
+    // Atomic rotation (board #803): the invite row and the
+    // canonical current-invite row for (spaceId, email) land in
+    // one transaction, so the canonical pointer can never name
+    // a token that does not exist, and a superseded token fails
+    // the canonical check at acceptance even if the rotating
+    // create never enumerated it through the space-index GSI.
+    // False = token-hash collision; the core re-mints and the
+    // canonical row is untouched by the cancelled transaction.
     try {
       await doc.send(
-        new PutCommand({
-          TableName: tables.invite,
-          Item: row,
-          ConditionExpression: 'attribute_not_exists(tokenHash)',
+        new TransactWriteCommand({
+          TransactItems: [
+            {
+              Put: {
+                TableName: tables.invite,
+                Item: row,
+                ConditionExpression: 'attribute_not_exists(tokenHash)',
+              },
+            },
+            {
+              Put: {
+                TableName: tables.inviteCurrent,
+                Item: canonical,
+              },
+            },
+          ],
         })
       );
       return true;
     } catch (err: any) {
-      if (err && err.name === 'ConditionalCheckFailedException') return false;
+      if (err && err.name === 'TransactionCanceledException') return false;
       throw err;
     }
+  },
+  async getCanonicalInvite(spaceId: string, email: string) {
+    // Strongly consistent: this read decides whether a token is
+    // still the current invite for its address (board #803).
+    const result: any = await doc.send(
+      new GetCommand({
+        TableName: tables.inviteCurrent,
+        Key: { spaceId, email },
+        ConsistentRead: true,
+      })
+    );
+    return result.Item || null;
   },
   async getInviteByHash(tokenHash: string) {
     const result: any = await doc.send(
@@ -129,8 +161,10 @@ const store = {
   listInvites(spaceId: string) {
     // space-index GSI (spaceId + createdAt). Eventually consistent
     // is acceptable here: the list drives owner display, revoke
-    // lookup and the pending cap, never an authorization decision
-    // (accept reads the invite row itself, strongly consistent).
+    // lookup, the pending cap and best-effort rotation cleanup,
+    // never an authorization decision (accept reads the invite
+    // row and the canonical current-invite row, both strongly
+    // consistent — board #803).
     return queryAll(
       {
         TableName: tables.invite,
@@ -141,20 +175,74 @@ const store = {
       1000
     );
   },
-  async deleteInvite(tokenHash: string) {
-    await doc.send(
-      new DeleteCommand({ TableName: tables.invite, Key: { tokenHash } })
-    );
+  async deleteInvite(tokenHash: string, canonical?: any) {
+    if (!canonical) {
+      await doc.send(
+        new DeleteCommand({ TableName: tables.invite, Key: { tokenHash } })
+      );
+      return;
+    }
+    // Revoke/consume: delete the invite and the canonical row
+    // pointing at it in one transaction. A cancel means the
+    // canonical row points at a newer invite (or is absent):
+    // delete only this invite row, never the newer pointer.
+    try {
+      await doc.send(
+        new TransactWriteCommand({
+          TransactItems: [
+            {
+              Delete: {
+                TableName: tables.invite,
+                Key: { tokenHash },
+              },
+            },
+            {
+              Delete: {
+                TableName: tables.inviteCurrent,
+                Key: { spaceId: canonical.spaceId, email: canonical.email },
+                ConditionExpression: 'currentTokenHash = :tokenHash',
+                ExpressionAttributeValues: { ':tokenHash': tokenHash },
+              },
+            },
+          ],
+        })
+      );
+    } catch (err: any) {
+      if (!err || err.name !== 'TransactionCanceledException') throw err;
+      await doc.send(
+        new DeleteCommand({ TableName: tables.invite, Key: { tokenHash } })
+      );
+    }
   },
-  async acceptInvite({ tokenHash, nowEpoch, member, expectedMember }: any) {
-    // Single-use, atomically: the invite row is deleted only if
-    // it still exists and is unexpired at transaction time, and
-    // the member row lands in the same transaction, conditioned
-    // on the member state the core read (board #801) so a
-    // concurrent demotion/removal cancels instead of being
-    // overwritten. A cancel leaves the invite intact; the core
-    // re-reads and retries, or reports INVITE_INVALID when the
-    // invite itself is gone.
+  async acceptInvite({ tokenHash, nowEpoch, member, expectedMember, canonical }: any) {
+    // Single-use and rotation-safe, atomically: the invite row
+    // is deleted only if it still exists and is unexpired at
+    // transaction time, the canonical current-invite row must
+    // still point at this token (board #803 — a rotation landing
+    // mid-accept cancels instead of letting the superseded role
+    // through; a legacy invite with no canonical row conditions
+    // on it still being absent), and the member row lands in the
+    // same transaction, conditioned on the member state the
+    // core read (board #801) so a concurrent demotion/removal
+    // cancels instead of being overwritten. A cancel leaves the
+    // invite intact; the core re-reads and retries, or reports
+    // INVITE_INVALID when the invite was spent/rotated away.
+    const canonicalItem = canonical && canonical.expectedTokenHash
+      ? {
+          Delete: {
+            TableName: tables.inviteCurrent,
+            Key: { spaceId: canonical.spaceId, email: canonical.email },
+            ConditionExpression: 'currentTokenHash = :tokenHash',
+            ExpressionAttributeValues: { ':tokenHash': tokenHash },
+          },
+        }
+      : {
+          ConditionCheck: {
+            TableName: tables.inviteCurrent,
+            Key: { spaceId: canonical.spaceId, email: canonical.email },
+            ConditionExpression: 'attribute_not_exists(spaceId)',
+          },
+        };
     try {
       await doc.send(
         new TransactWriteCommand({
@@ -168,6 +256,7 @@ const store = {
                 ExpressionAttributeValues: { ':now': nowEpoch },
               },
             },
+            canonicalItem,
             {
               Put: {
                 TableName: tables.member,
@@ -206,7 +295,25 @@ const store = {
     );
   },
   async putPresence(row: any) {
-    await doc.send(new PutCommand({ TableName: tables.presence, Item: row }));
+    // Conditional on no newer heartbeat having landed since the
+    // core's throttle read (board #803): a stale in-flight
+    // heartbeat cannot overwrite a fresher presence row. False
+    // means the fresher row won; the core reports throttled.
+    try {
+      await doc.send(
+        new PutCommand({
+          TableName: tables.presence,
+          Item: row,
+          ConditionExpression:
+            'attribute_not_exists(spaceId) OR heartbeatAt < :heartbeatAt',
+          ExpressionAttributeValues: { ':heartbeatAt': row.heartbeatAt },
+        })
+      );
+      return true;
+    } catch (err: any) {
+      if (err && err.name === 'ConditionalCheckFailedException') return false;
+      throw err;
+    }
   },
   async deletePresence(spaceId: string, userId: string) {
     await doc.send(

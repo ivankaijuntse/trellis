@@ -37,11 +37,13 @@ function matchesExpectation(current, expected) {
 function makeStore() {
   const members = new Map(); // spaceId|userId -> row
   const invites = new Map(); // tokenHash -> row
+  const inviteCurrent = new Map(); // spaceId|email -> canonical row (board #803)
   const presence = new Map(); // spaceId|userId -> row
   const clone = (v) => JSON.parse(JSON.stringify(v));
   return {
     _members: members,
     _invites: invites,
+    _inviteCurrent: inviteCurrent,
     _presence: presence,
     async getMember(spaceId, userId) {
       const row = members.get(spaceId + '|' + userId);
@@ -67,10 +69,20 @@ function makeStore() {
     async deleteMember(spaceId, userId) {
       members.delete(spaceId + '|' + userId);
     },
-    async createInvite(row) {
+    // Transaction semantics (board #803): the invite row and
+    // the canonical (spaceId, email) pointer land together or
+    // not at all; a token-hash collision leaves the canonical
+    // row untouched.
+    async createInvite(row, canonical) {
       if (invites.has(row.tokenHash)) return false;
       invites.set(row.tokenHash, clone(row));
+      inviteCurrent.set(
+        canonical.spaceId + '|' + canonical.email, clone(canonical));
       return true;
+    },
+    async getCanonicalInvite(spaceId, email) {
+      const row = inviteCurrent.get(spaceId + '|' + email);
+      return row ? clone(row) : null;
     },
     async getInviteByHash(tokenHash) {
       const row = invites.get(tokenHash);
@@ -81,20 +93,40 @@ function makeStore() {
         .filter((r) => r.spaceId === spaceId)
         .map(clone);
     },
-    async deleteInvite(tokenHash) {
+    // With a canonical key (revoke/consume): the canonical row
+    // goes too, but only if it still points at this token — a
+    // newer pointer is never deleted by an older revoke.
+    async deleteInvite(tokenHash, canonical) {
       invites.delete(tokenHash);
+      if (canonical) {
+        const key = canonical.spaceId + '|' + canonical.email;
+        const current = inviteCurrent.get(key);
+        if (current && current.currentTokenHash === tokenHash) {
+          inviteCurrent.delete(key);
+        }
+      }
     },
-    async acceptInvite({ tokenHash, nowEpoch, member, expectedMember }) {
-      // Transaction semantics: both conditions are checked
-      // before either write, so a member-condition cancel
-      // leaves the invite intact for the core's retry.
+    async acceptInvite({ tokenHash, nowEpoch, member, expectedMember, canonical }) {
+      // Transaction semantics: every condition is checked before
+      // any write, so a cancel leaves the invite intact for the
+      // core's retry. Canonical condition (board #803): the
+      // current-invite row must still point at this token, or
+      // still be absent for a legacy invite.
       const row = invites.get(tokenHash);
       if (!row || row.expiresAtEpoch <= nowEpoch) return false;
+      const canonicalKey = canonical.spaceId + '|' + canonical.email;
+      const current = inviteCurrent.get(canonicalKey);
+      if (canonical.expectedTokenHash) {
+        if (!current || current.currentTokenHash !== tokenHash) return false;
+      } else if (current) {
+        return false;
+      }
       const key = member.spaceId + '|' + member.userId;
       if (!matchesExpectation(members.get(key) || null, expectedMember)) {
         return false;
       }
       invites.delete(tokenHash);
+      inviteCurrent.delete(canonicalKey);
       members.set(key, clone(member));
       return true;
     },
@@ -107,8 +139,14 @@ function makeStore() {
         .filter((r) => r.spaceId === spaceId)
         .map(clone);
     },
+    // Conditional heartbeat (board #803): a stale write cannot
+    // overwrite a fresher presence row.
     async putPresence(row) {
-      presence.set(row.spaceId + '|' + row.userId, clone(row));
+      const key = row.spaceId + '|' + row.userId;
+      const current = presence.get(key);
+      if (current && current.heartbeatAt >= row.heartbeatAt) return false;
+      presence.set(key, clone(row));
+      return true;
     },
     async deletePresence(spaceId, userId) {
       presence.delete(spaceId + '|' + userId);
@@ -597,6 +635,176 @@ async function main() {
     }
   });
 
+  await check('invite rotation atomicity: canonical row, no GSI reliance (board #803)', async () => {
+    // Rotation before GSI visibility: the first invite is
+    // invisible to the rotating create's listInvites (eventually
+    // consistent space-index), so its row survives cleanup — but
+    // the canonical row already points at the replacement, so
+    // the old editor token is dead and only the viewer token
+    // redeems, as viewer.
+    {
+      const store = await seededStore();
+      const service = makeService(store);
+      const first = await service.createSpaceInvite(OWNER, {
+        spaceId: 'space-1', email: 'rot@example.com', role: 'editor',
+      });
+      const realList = store.listInvites.bind(store);
+      store.listInvites = async () => []; // GSI has not caught up
+      const second = await service.createSpaceInvite(OWNER, {
+        spaceId: 'space-1', email: 'rot@example.com', role: 'viewer',
+      });
+      store.listInvites = realList;
+      assert.strictEqual(store._invites.size, 2, 'old row survived GSI-blind cleanup');
+      const canonical = await store.getCanonicalInvite('space-1', 'rot@example.com');
+      assert.strictEqual(
+        canonical.currentTokenHash, core.hashInviteToken(second.token),
+        'canonical row points at the replacement');
+      const invitee = {
+        userId: 'user-rot', email: 'rot@example.com', emailVerified: true,
+      };
+      await rejects(
+        service.acceptSpaceInvite(invitee, { token: first.token }),
+        /INVITE_INVALID/);
+      const member = await service.acceptSpaceInvite(invitee, { token: second.token });
+      assert.strictEqual(member.role, 'viewer', 'downgraded role is what redeems');
+      assert.strictEqual(store._inviteCurrent.size, 0, 'canonical consumed on accept');
+    }
+    // Concurrent creates for one address: neither sees the other
+    // through the GSI; the last transaction to land is the only
+    // redeemable token.
+    {
+      const store = await seededStore();
+      const service = makeService(store);
+      store.listInvites = async () => [];
+      const a = await service.createSpaceInvite(OWNER, {
+        spaceId: 'space-1', email: 'race@example.com', role: 'editor',
+      });
+      const b = await service.createSpaceInvite(OWNER, {
+        spaceId: 'space-1', email: 'race@example.com', role: 'viewer',
+      });
+      const invitee = {
+        userId: 'user-race', email: 'race@example.com', emailVerified: true,
+      };
+      await rejects(
+        service.acceptSpaceInvite(invitee, { token: a.token }), /INVITE_INVALID/);
+      const member = await service.acceptSpaceInvite(invitee, { token: b.token });
+      assert.strictEqual(member.role, 'viewer');
+    }
+    // Rotation landing mid-accept: the accept transaction's
+    // canonical condition cancels, the retry sees the mismatch,
+    // and the superseded editor role never lands.
+    {
+      const store = await seededStore();
+      const service = makeService(store);
+      const first = await service.createSpaceInvite(OWNER, {
+        spaceId: 'space-1', email: 'mid@example.com', role: 'editor',
+      });
+      const realAccept = store.acceptInvite.bind(store);
+      let replacement = null;
+      store.acceptInvite = async (args) => {
+        if (!replacement) {
+          replacement = await service.createSpaceInvite(OWNER, {
+            spaceId: 'space-1', email: 'mid@example.com', role: 'viewer',
+          });
+        }
+        return realAccept(args);
+      };
+      const invitee = {
+        userId: 'user-mid', email: 'mid@example.com', emailVerified: true,
+      };
+      await rejects(
+        service.acceptSpaceInvite(invitee, { token: first.token }),
+        /INVITE_INVALID/);
+      assert.ok(
+        !store._members.has('space-1|user-mid'),
+        'superseded accept wrote no member row');
+      store.acceptInvite = realAccept;
+      const member = await service.acceptSpaceInvite(
+        invitee, { token: replacement.token });
+      assert.strictEqual(member.role, 'viewer');
+    }
+    // Legacy invite with no canonical row (pre-#803): still
+    // redeemable, but a rotation kills it even when the legacy
+    // row was never enumerated.
+    {
+      const store = await seededStore();
+      const service = makeService(store);
+      const legacyToken = 'legacy-token-0123456789abcdef0123456789ab';
+      store._invites.set(core.hashInviteToken(legacyToken), {
+        __typename: 'SpaceInvite',
+        tokenHash: core.hashInviteToken(legacyToken),
+        inviteId: 'legacy-1',
+        spaceId: 'space-1',
+        email: 'legacy@example.com',
+        role: 'editor',
+        createdBy: OWNER.userId,
+        createdAt: new Date(nowMs).toISOString(),
+        expiresAt: new Date(nowMs + core.INVITE_TTL_MS).toISOString(),
+        expiresAtEpoch: Math.floor((nowMs + core.INVITE_TTL_MS) / 1000),
+      });
+      store.listInvites = async () => [];
+      const rotated = await service.createSpaceInvite(OWNER, {
+        spaceId: 'space-1', email: 'legacy@example.com', role: 'viewer',
+      });
+      const invitee = {
+        userId: 'user-legacy', email: 'legacy@example.com', emailVerified: true,
+      };
+      await rejects(
+        service.acceptSpaceInvite(invitee, { token: legacyToken }),
+        /INVITE_INVALID/);
+      const member = await service.acceptSpaceInvite(
+        invitee, { token: rotated.token });
+      assert.strictEqual(member.role, 'viewer');
+    }
+    // Revoke clears the canonical pointer; re-inviting the same
+    // address afterwards issues a fresh redeemable token.
+    {
+      const store = await seededStore();
+      const service = makeService(store);
+      const created = await service.createSpaceInvite(OWNER, {
+        spaceId: 'space-1', email: 'rev@example.com', role: 'editor',
+      });
+      await service.revokeSpaceInvite(OWNER, {
+        spaceId: 'space-1', inviteId: created.inviteId,
+      });
+      assert.strictEqual(store._inviteCurrent.size, 0, 'canonical cleared on revoke');
+      const again = await service.createSpaceInvite(OWNER, {
+        spaceId: 'space-1', email: 'rev@example.com', role: 'viewer',
+      });
+      const invitee = {
+        userId: 'user-rev', email: 'rev@example.com', emailVerified: true,
+      };
+      await rejects(
+        service.acceptSpaceInvite(invitee, { token: created.token }),
+        /INVITE_INVALID/);
+      const member = await service.acceptSpaceInvite(invitee, { token: again.token });
+      assert.strictEqual(member.role, 'viewer');
+    }
+    // Presence: a fresher heartbeat landing between the throttle
+    // read and the write wins; the stale write reports throttled
+    // and does not overwrite it (board #803).
+    {
+      const store = await seededStore();
+      const service = makeService(store);
+      const realPut = store.putPresence.bind(store);
+      let raced = false;
+      store.putPresence = async (row) => {
+        if (!raced) {
+          raced = true;
+          await realPut({ ...row, cursorX: 77, heartbeatAt: row.heartbeatAt + 1000 });
+        }
+        return realPut(row);
+      };
+      const result = await service.heartbeatPresence(EDITOR, {
+        spaceId: 'space-1', cursorX: 10, cursorY: 20,
+      });
+      assert.strictEqual(result.throttled, true, 'stale heartbeat throttled');
+      assert.strictEqual(
+        store._presence.get('space-1|' + EDITOR.userId).cursorX, 77,
+        'fresher presence row preserved');
+    }
+  });
+
   await check('dispatch: real AppSync event.fieldName shape for every op (board #787)', async () => {
     const store = await seededStore();
     const service = makeService(store);
@@ -691,6 +899,16 @@ async function main() {
     assert.ok(handler.includes('updatedAt = :expectedUpdatedAt'));
     assert.ok(handler.includes('...memberCondition(expectedMember)'));
     assert.ok(handler.includes('...(expected ? memberCondition(expected) : {})'));
+    // Invite rotation is canonical-row atomic in the adapter
+    // (board #803): create writes invite + canonical pointer in
+    // one transaction, accept conditions on the pointer still
+    // naming the presented token, presence writes are
+    // conditional on no fresher heartbeat.
+    assert.ok(backend.includes("gardenTable(\n    'SpaceInviteCurrent', 'spaceId', 'email'"));
+    assert.ok(backend.includes('INVITE_CURRENT_TABLE'));
+    assert.ok(handler.includes('tables.inviteCurrent'));
+    assert.ok(handler.includes('currentTokenHash = :tokenHash'));
+    assert.ok(handler.includes('heartbeatAt < :heartbeatAt'));
     assert.doesNotMatch(
       data,
       /\b(?:SpaceInvite|SpacePresence|SpaceMember)\s*:\s*a\s*\.model\s*\(/,

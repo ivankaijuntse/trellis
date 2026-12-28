@@ -974,3 +974,30 @@ content edits ship as a PR here, then the publish step re-runs.
   `tests/collab-backend.test.cjs` (delete/demote between read
   and put, demote between read and accept, owner-profile
   creation race) plus handler condition pins. No AWS deploy.
+- 2026-12-28 (board #803, Codex P1 on PR #20, expanded #801
+  scope): invite rotation is now atomic via a canonical
+  current-invite row. New internal table
+  `SpaceInviteCurrent(spaceId, email, currentTokenHash, …,
+  TTL expiresAtEpoch)`; `createSpaceInvite` writes the invite
+  row + canonical pointer in one DynamoDB transaction (GSI
+  enumeration of pending invites is cleanup/cap only, never
+  the safety mechanism), and `acceptSpaceInvite` re-reads the
+  canonical row strongly consistently per attempt and
+  conditions its transaction on the pointer still naming the
+  presented token (legacy invites with no canonical row
+  condition on it still being absent, so a mid-accept rotation
+  cancels and the retry reports `INVITE_INVALID`). Revoke and
+  owner-consume delete the canonical row only when it still
+  points at the revoked token. A rotated-away editor token is
+  therefore dead the moment a viewer replacement lands, even
+  if the old row was never visible through the eventually
+  consistent space-index GSI; concurrent creates linearize at
+  the canonical transaction, last writer redeemable only.
+  Presence heartbeat writes are now conditional on no fresher
+  heartbeat having landed (`heartbeatAt < :heartbeatAt`), stale
+  writes report throttled. Regression check in
+  `tests/collab-backend.test.cjs` (rotation before GSI
+  visibility, concurrent creates, rotation mid-accept, legacy
+  invite rotation, revoke clears canonical, presence race)
+  plus handler/backend wiring pins. Code only, no AWS deploy;
+  PR #20 re-review + fresh Codex review owed on #797.

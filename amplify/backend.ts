@@ -131,7 +131,13 @@ for (const table of Object.values(gardenTables)) {
 // keyed by the invite token's SHA-256 hash (the plaintext token is
 // never stored) with a space-index for owner list/revoke; rows
 // TTL-expire at expiresAtEpoch (accept also checks expiry on a
-// strongly-consistent read, since TTL deletion lags). Presence is
+// strongly-consistent read, since TTL deletion lags).
+// SpaceInviteCurrent (board #803) is the canonical current invite
+// per (spaceId, email): written in the same transaction as each
+// new SpaceInvite row and checked/deleted in the accept
+// transaction, so re-inviting an address rotates the token
+// atomically instead of relying on enumerating pending invites
+// through the eventually consistent space-index GSI. Presence is
 // spaceId+userId with a 30s TTL; reads additionally filter on
 // heartbeatAt. No email/SMS service: the owner shares the invite
 // link manually.
@@ -139,12 +145,15 @@ const collabTables = {
   SpaceInvite: gardenTable('SpaceInvite', 'tokenHash', undefined, [
     { name: 'space-index', partitionKey: 'spaceId', sortKey: 'createdAt' },
   ], 'expiresAtEpoch'),
+  SpaceInviteCurrent: gardenTable(
+    'SpaceInviteCurrent', 'spaceId', 'email', [], 'expiresAtEpoch'),
   SpacePresence: gardenTable('SpacePresence', 'spaceId', 'userId', [], 'expiresAtEpoch'),
 };
 const collabLambda = backend.collab.resources.lambda;
 backend.collab.addEnvironment('SPACE_TABLE', tables['Space'].tableName);
 backend.collab.addEnvironment('MEMBER_TABLE', tables['SpaceMember'].tableName);
 backend.collab.addEnvironment('INVITE_TABLE', collabTables['SpaceInvite'].tableName);
+backend.collab.addEnvironment('INVITE_CURRENT_TABLE', collabTables['SpaceInviteCurrent'].tableName);
 backend.collab.addEnvironment('PRESENCE_TABLE', collabTables['SpacePresence'].tableName);
 // Collab reads the private Space row (ownership) and manages
 // member rows; it never touches op/counter/dedupe tables.

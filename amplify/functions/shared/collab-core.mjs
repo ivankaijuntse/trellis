@@ -22,7 +22,14 @@
  *   the owner to share manually (no email/SMS service, no cost).
  *   Accept requires a signed-in caller whose verified email claim
  *   matches the invited address. Re-inviting the same address
- *   rotates the token (the old pending invite is deleted).
+ *   rotates the token atomically (board #803): a canonical
+ *   current-invite row per (spaceId, email) is written in the
+ *   same transaction as the new invite, and acceptance is
+ *   conditioned on the canonical row still pointing at the
+ *   presented token — never on enumerating pending invites
+ *   through the eventually consistent space-index GSI, which can
+ *   miss a just-created invite and leave a rotated-away (e.g.
+ *   editor) token redeemable after a downgrade to viewer.
  * - Presence is ephemeral: heartbeat throttled server-side to at
  *   most one write per 2s per member, rows expire after 30s
  *   (DynamoDB TTL plus a read-time heartbeat filter, since TTL
@@ -239,37 +246,62 @@ export function createCollabService({ store, getSpace, now, randomToken, randomI
     const nowMs = clock();
     const pending = (await store.listInvites(spaceId))
       .filter((row) => row.expiresAtEpoch * 1000 > nowMs);
-    // Re-inviting an address rotates its token on a best-effort
-    // basis: pending invites are listed through the eventually
-    // consistent space-index GSI, so a just-created invite may be
-    // invisible here and its token can briefly stay live alongside
-    // the new one until a later rotation/revoke sees and deletes
-    // it. Each token is still single-use, email-bound and expiring.
-    for (const row of pending.filter((r) => r.email === email)) {
-      await store.deleteInvite(row.tokenHash);
-    }
     const remaining = pending.filter((r) => r.email !== email);
     if (remaining.length >= MAX_PENDING_INVITES_PER_SPACE) {
       throw codedError('QUOTA', 'too many pending invites for this space');
     }
-    const token = mintToken();
-    const row = {
-      __typename: 'SpaceInvite',
-      tokenHash: hashInviteToken(token),
-      inviteId: mintId(),
-      spaceId,
-      email,
-      role,
-      createdBy: caller.userId,
-      createdAt: new Date(nowMs).toISOString(),
-      expiresAt: new Date(nowMs + INVITE_TTL_MS).toISOString(),
-      expiresAtEpoch: Math.floor((nowMs + INVITE_TTL_MS) / 1000),
-    };
-    if (!(await store.createInvite(row))) {
-      throw codedError('TRANSIENT', 'invite token collision; retry');
+    // Cleanup only: delete GSI-visible pending invites for this
+    // address. This enumeration is eventually consistent and is
+    // NOT what makes rotation safe — a just-created invite may
+    // be invisible here and survive as a row. Rotation safety
+    // comes from the canonical current-invite row written
+    // atomically with the new invite below (board #803):
+    // acceptance requires the canonical row to still point at
+    // the presented token, so any superseded token is dead the
+    // moment the rotation transaction lands, visible or not.
+    for (const row of pending.filter((r) => r.email === email)) {
+      await store.deleteInvite(row.tokenHash);
     }
-    // The plaintext token leaves the server exactly here, once.
-    return { ...inviteProjection(row), token };
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const token = mintToken();
+      const row = {
+        __typename: 'SpaceInvite',
+        tokenHash: hashInviteToken(token),
+        inviteId: mintId(),
+        spaceId,
+        email,
+        role,
+        createdBy: caller.userId,
+        createdAt: new Date(nowMs).toISOString(),
+        expiresAt: new Date(nowMs + INVITE_TTL_MS).toISOString(),
+        expiresAtEpoch: Math.floor((nowMs + INVITE_TTL_MS) / 1000),
+      };
+      // Atomic in the adapter: put the invite (conditioned on
+      // its hash being unused) and point the canonical
+      // (spaceId, email) row at it in one transaction. A
+      // concurrent create for the same address linearizes at
+      // this transaction: the last one to land is the only
+      // redeemable token, earlier ones fail the canonical check
+      // at acceptance even if their rows were never enumerated.
+      const canonical = {
+        __typename: 'SpaceInviteCurrent',
+        spaceId,
+        email,
+        currentTokenHash: row.tokenHash,
+        inviteId: row.inviteId,
+        role,
+        createdBy: caller.userId,
+        updatedAt: new Date(nowMs).toISOString(),
+        expiresAtEpoch: row.expiresAtEpoch,
+      };
+      if (await store.createInvite(row, canonical)) {
+        // The plaintext token leaves the server exactly here, once.
+        return { ...inviteProjection(row), token };
+      }
+      // Token-hash collision: mint a fresh token and retry; the
+      // cancelled transaction left the canonical row untouched.
+    }
+    throw codedError('TRANSIENT', 'invite token collision; retry');
   }
 
   async function listSpaceInvites(caller, args) {
@@ -293,7 +325,14 @@ export function createCollabService({ store, getSpace, now, randomToken, randomI
     const row = (await store.listInvites(spaceId))
       .find((r) => r.inviteId === args.inviteId);
     if (!row) throw codedError('NOT_FOUND', 'no such invite');
-    await store.deleteInvite(row.tokenHash);
+    // Delete the invite and, if the canonical row still points
+    // at it, the canonical row too (one transaction in the
+    // adapter), so a revoked token can never be redeemed and no
+    // dangling canonical pointer survives it.
+    await store.deleteInvite(row.tokenHash, {
+      spaceId,
+      email: row.email,
+    });
     return { ...inviteProjection(row), revoked: true };
   }
 
@@ -331,8 +370,17 @@ export function createCollabService({ store, getSpace, now, randomToken, randomI
     }
     if (space.owner === caller.userId) {
       // Owner invited their own address (only possible before an
-      // email change): consume the token, stay owner.
-      await store.deleteInvite(tokenHash);
+      // email change): consume the token, stay owner. A rotated-
+      // away token is already dead, canonical check first.
+      const canonical = await store.getCanonicalInvite(
+        invite.spaceId, invite.email);
+      if (canonical && canonical.currentTokenHash !== tokenHash) {
+        throw codedError('INVITE_INVALID', 'invite link is invalid or expired');
+      }
+      await store.deleteInvite(tokenHash, {
+        spaceId: invite.spaceId,
+        email: invite.email,
+      });
       const ownerRow = await store.getMember(invite.spaceId, caller.userId);
       return memberProjection({
         spaceId: invite.spaceId,
@@ -351,6 +399,20 @@ export function createCollabService({ store, getSpace, now, randomToken, randomI
     // the fresh row (board #801).
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const attemptMs = clock();
+      // Canonical rotation check (board #803), strongly
+      // consistent and re-read per attempt: if a newer invite
+      // for this (spaceId, email) has superseded the presented
+      // token, it is dead even if its row still exists because
+      // the rotating create never saw it through the GSI. A
+      // missing canonical row means a pre-#803 legacy invite;
+      // the transaction then conditions on it still being
+      // absent, so a rotation landing mid-accept cancels and
+      // the retry sees the mismatch above.
+      const canonical = await store.getCanonicalInvite(
+        invite.spaceId, invite.email);
+      if (canonical && canonical.currentTokenHash !== tokenHash) {
+        throw codedError('INVITE_INVALID', 'invite link is invalid or expired');
+      }
       const existing = await store.getMember(invite.spaceId, caller.userId);
       if (!existing) {
         const members = await store.listMembers(invite.spaceId);
@@ -372,20 +434,31 @@ export function createCollabService({ store, getSpace, now, randomToken, randomI
         updatedAt: new Date(attemptMs).toISOString(),
       };
       // Atomic in the adapter: delete the invite (conditioned on
-      // it still existing and being unexpired) and put the member
+      // it still existing and being unexpired), delete/condition
+      // the canonical row (it must still point at this token, or
+      // still be absent for a legacy invite), and put the member
       // row (conditioned on the state read above) in one
-      // transaction, so a token can never be spent twice and a
-      // concurrent member change is never overwritten.
+      // transaction, so a token can never be spent twice, a
+      // rotation landing mid-accept cancels instead of letting
+      // the superseded role through, and a concurrent member
+      // change is never overwritten.
       const accepted = await store.acceptInvite({
         tokenHash,
         nowEpoch: Math.floor(attemptMs / 1000),
         member,
         expectedMember: memberExpectation(existing),
+        canonical: {
+          spaceId: invite.spaceId,
+          email: invite.email,
+          expectedTokenHash: canonical ? tokenHash : null,
+        },
       });
       if (accepted) return memberProjection(member);
-      // Cancelled: either the invite was spent/revoked/expired
-      // concurrently (terminal, indistinguishable) or the
-      // member row changed under us (retry on the fresh row).
+      // Cancelled: either the invite was spent/revoked/rotated/
+      // expired concurrently (terminal, indistinguishable — the
+      // canonical re-check at the top of the next attempt
+      // reports rotation) or the member row changed under us
+      // (retry on the fresh row).
       const current = await store.getInviteByHash(tokenHash);
       if (!current || current.expiresAtEpoch * 1000 <= clock()) {
         throw codedError('INVITE_INVALID', 'invite link is invalid or expired');
@@ -529,9 +602,13 @@ export function createCollabService({ store, getSpace, now, randomToken, randomI
       heartbeatAt: nowMs,
       expiresAtEpoch: Math.floor((nowMs + PRESENCE_TTL_MS) / 1000),
     };
-    await store.putPresence(row);
+    // Conditional in the adapter on no newer heartbeat having
+    // landed since the read above (board #803): a concurrent
+    // heartbeat that already wrote a fresher row wins, and this
+    // stale write reports as throttled instead of overwriting it.
+    const written = await store.putPresence(row);
     return {
-      throttled: false,
+      throttled: written === false,
       presence: activePresence(await store.listPresence(spaceId), nowMs),
     };
   }

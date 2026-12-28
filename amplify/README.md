@@ -82,11 +82,16 @@ What this defines:
   share manually — no email/SMS service — and only its SHA-256
   hash is stored (`SpaceInvite` keyed by `tokenHash`,
   `space-index` GSI for owner list/revoke; re-inviting an
-  address rotates the token). `acceptSpaceInvite` requires a
+  address rotates the token atomically via the canonical
+  `SpaceInviteCurrent(spaceId, email)` row written in the same
+  transaction as the new invite — board #803 — so a superseded
+  token is dead even if it was never visible through the
+  eventually consistent GSI). `acceptSpaceInvite` requires a
   signed-in caller whose **verified** email claim matches the
   invited address, never downgrades an existing editor, and
-  consumes the invite + writes the member row in one DynamoDB
-  transaction. Caps: 100 members/space, 50 pending invites.
+  consumes the invite + canonical row + writes the member row
+  in one DynamoDB transaction conditioned on the canonical row
+  still pointing at the presented token. Caps: 100 members/space, 50 pending invites.
   Presence (`SpacePresence`, spaceId+userId) is members-only,
   heartbeat-throttled server-side to ≤1 write/2s per member,
   30s TTL (read-time heartbeat filter too, TTL deletion lags),
@@ -249,8 +254,9 @@ SMS), so the free-tier avoid list still holds.
 
 ## P3 collab redeploy + verify (board #793, owner/Codex)
 
-Code-only change: two new DynamoDB tables (`SpaceInvite` with
-`space-index` GSI + TTL, `SpacePresence` with TTL), one Lambda
+Code-only change: three new DynamoDB tables (`SpaceInvite` with
+`space-index` GSI + TTL, `SpaceInviteCurrent` canonical
+rotation row with TTL, `SpacePresence` with TTL), one Lambda
 (`collab`), nine custom operations, and the `onOp` subscription
 with its JS pipeline resolver + read-only `SpaceMemberDS` data
 source. No new AWS services (no SES/SMS/OpenSearch/cache/WAF),

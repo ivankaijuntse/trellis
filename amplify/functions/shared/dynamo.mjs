@@ -21,6 +21,7 @@ export const tables = {
   counter: process.env.COUNTER_TABLE,
   // P3 collab (board #793): invite + presence tables, Lambda-only.
   invite: process.env.INVITE_TABLE,
+  inviteCurrent: process.env.INVITE_CURRENT_TABLE,
   presence: process.env.PRESENCE_TABLE,
   // P2 gardens (board #720): public-copy tables, Lambda-only.
   garden: process.env.GARDEN_TABLE,
