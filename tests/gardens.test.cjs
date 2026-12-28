@@ -129,7 +129,7 @@ async function main() {
       '../amplify/functions/shared/gardens-core.mjs');
     const clean = core.sanitizeSnapshot(snap);
     assert.strictEqual(clean.notes.length, 2);
-    assert.strictEqual(clean.edges[0].id, 'opposition:n1:n2');
+    assert.strictEqual(clean.edges[0].id, '["opposition","n1","n2"]');
     assert.strictEqual(clean.rootId, 'n1');
     assert.ok(!JSON.stringify(clean).includes('createdAt'));
   });
