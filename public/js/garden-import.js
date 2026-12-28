@@ -95,7 +95,16 @@
     var title = isBoundedString(snapshot.title, LIMITS.maxTitleChars)
       ? snapshot.title
       : 'Untitled garden';
-    return 'Planted from the public garden "' + title + '" by ' + author + '.';
+    var prefix = 'Planted from the public garden "';
+    var suffix = '" by ' + author + '.';
+    var line = prefix + title + suffix;
+    if (line.length <= LIMITS.maxAttributionChars) return line;
+    // Valid titles/authors can still overflow the attribution cap
+    // together; truncate the title (keeping the author) so the
+    // derived line always validates.
+    var room = LIMITS.maxAttributionChars - prefix.length - suffix.length - 1;
+    var truncated = room > 0 ? title.slice(0, room) + '…' : '…';
+    return prefix + truncated + suffix;
   }
 
   /*
@@ -240,7 +249,8 @@
     if (
       snapshot.rootId !== undefined &&
       snapshot.rootId !== null &&
-      !Model.hasOwn(snapshot.notes, snapshot.rootId)
+      (typeof snapshot.rootId !== 'string' ||
+        !Model.hasOwn(snapshot.notes, snapshot.rootId))
     ) {
       problems.push('rootId does not name a note');
     }
