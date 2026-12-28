@@ -323,6 +323,35 @@ async function main() {
     assert.strictEqual(Gardens.isPlanting('space-half', markerStorage), false);
   });
 
+  await check('plant marker: failed storage write keeps in-memory fallback', () => {
+    // localStorage readable but setItem throws (quota/private
+    // mode): the persisted list stays empty, so reads must use
+    // the in-memory copy or the sync poll pushes a partial copy.
+    const backing = createFakeLocalStorage();
+    const unwritable = {
+      getItem: (k) => backing.getItem(k),
+      setItem: () => { throw new Error('quota'); },
+      removeItem: () => { throw new Error('quota'); },
+    };
+    Gardens.markPlanting('space-unwritable', unwritable);
+    assert.strictEqual(
+      Gardens.isPlanting('space-unwritable', unwritable), true);
+    Gardens.unmarkPlanting('space-unwritable', unwritable);
+    assert.strictEqual(
+      Gardens.isPlanting('space-unwritable', unwritable), false);
+  });
+
+  await check('normalizeGarden: re-normalizing keeps rawStatus', () => {
+    // showMine re-normalizes myList rows; hidden-auto must not
+    // flatten to plain 'hidden' in the owner view.
+    const once = Gardens.normalizeGarden({
+      slug: 'hidden-one', title: 'Hidden', status: 'hidden-auto',
+    });
+    const twice = Gardens.normalizeGarden(once);
+    assert.strictEqual(twice.status, 'hidden');
+    assert.strictEqual(twice.rawStatus, 'hidden-auto');
+  });
+
   const stub = Gardens.createStubTransport();
   await check('stub: browse/search/get demo gardens', async () => {
     const all = await stub.list();

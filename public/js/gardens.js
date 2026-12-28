@@ -168,7 +168,11 @@
       // the exact value for the admin page.
       status: raw.status === 'published' || raw.status == null
         ? 'published' : 'hidden',
-      rawStatus: typeof raw.status === 'string' ? raw.status : 'published',
+      // Preserve an already-normalized rawStatus (showMine
+      // re-normalizes myList rows) so hidden-auto/admin is not
+      // flattened to plain 'hidden' in the owner view.
+      rawStatus: typeof raw.rawStatus === 'string' ? raw.rawStatus
+        : (typeof raw.status === 'string' ? raw.status : 'published'),
       rootId: typeof raw.rootId === 'string' && noteIds[raw.rootId]
         ? raw.rootId : null,
       notes: notes,
@@ -394,6 +398,10 @@
   // covers the in-session sync poll, just not a tab close.
   var PLANTING_KEY = 'trellis.gardens.planting';
   var plantingMemory = Object.create(null);
+  // Storage object whose last write threw (quota/private mode):
+  // reads of it would return the stale persisted list and drop
+  // the in-memory fallback, so it stays authoritative in-session.
+  var plantingFailedStorage = null;
 
   function plantingStorage(explicit) {
     if (explicit) return explicit;
@@ -405,7 +413,9 @@
 
   function plantingSpaceIds(storage) {
     var store = plantingStorage(storage);
-    if (!store) return Object.keys(plantingMemory);
+    if (!store || store === plantingFailedStorage) {
+      return Object.keys(plantingMemory);
+    }
     try {
       var parsed = JSON.parse(store.getItem(PLANTING_KEY) || '[]');
       return Array.isArray(parsed)
@@ -422,7 +432,8 @@
     try {
       if (ids.length) store.setItem(PLANTING_KEY, JSON.stringify(ids));
       else store.removeItem(PLANTING_KEY);
-    } catch (err) { /* in-memory copy above still applies */ }
+      if (plantingFailedStorage === store) plantingFailedStorage = null;
+    } catch (err) { plantingFailedStorage = store; }
   }
 
   function markPlanting(spaceId, storage) {
