@@ -298,6 +298,22 @@
       .test(text);
   }
 
+  // Untrusted note ids (presence selectedNoteId, remote-op
+  // payload noteId) never go into a selector string: a
+  // backslash/quote-bearing id throws SyntaxError from
+  // querySelector. Scan dataset values instead.
+  function findNoteField(notes, noteId) {
+    if (!notes || !noteId) return null;
+    var fields = notes.querySelectorAll('[data-note-id]');
+    for (var i = 0; i < fields.length; i += 1) {
+      if (fields[i].dataset &&
+          fields[i].dataset.noteId === noteId) {
+        return fields[i];
+      }
+    }
+    return null;
+  }
+
   /* ---------- stub transport (labelled, local only) ---------- */
 
   function defaultStorage() {
@@ -727,6 +743,13 @@
       polling: false,
       generation: 0,         // bumps on space switch; stale
                              // async results check it
+      lastInvite: null,      // {email, role, link} just created;
+                             // token shown once, so the link
+                             // survives re-renders (cleared on
+                             // space switch / next invite)
+      membersFailures: 0,    // consecutive members() failures
+                             // or me-less loads, for retry
+      membersRetryAt: 0,     // next membership retry time
     };
 
     function membersById() {
@@ -773,6 +796,9 @@
             state.selectedNoteId = null;
             state.lastHeartbeatAt = 0;
             state.failures = 0;
+            state.lastInvite = null;
+            state.membersFailures = 0;
+            state.membersRetryAt = 0;
             state.generation += 1;
             applyViewerGuard();
             renderPresence();
@@ -787,6 +813,27 @@
 
     /* ----- members / invites ----- */
 
+    // While `me` is unknown (signed out at load, or the space
+    // has not synced yet), retry membership with capped
+    // backoff: signing in via the Sync panel changes neither
+    // the space nor the rail, so nothing else would re-ask,
+    // and heartbeat/poll early-return without `me`.
+    function scheduleMembersRetry() {
+      state.membersFailures += 1;
+      var delay = Math.min(30000,
+        POLL_MS * Math.pow(2, state.membersFailures - 1));
+      state.membersRetryAt = Date.now() + delay;
+    }
+    function maybeRetryMembers() {
+      if (!state.spaceId || state.me) return;
+      if (Date.now() < state.membersRetryAt) return;
+      // Push the next attempt out first so the 1s tick cannot
+      // stack overlapping members() calls while one is in
+      // flight; its result reschedules precisely.
+      state.membersRetryAt = Date.now() + POLL_MS;
+      refreshMembers();
+    }
+
     function refreshMembers() {
       var spaceId = state.spaceId;
       var generation = state.generation;
@@ -798,6 +845,15 @@
         state.me = result.me;
         state.members = result.members;
         state.failures = 0;
+        if (result.me) {
+          state.membersFailures = 0;
+          state.membersRetryAt = 0;
+        } else {
+          // Signed in but no member row yet (e.g. the space
+          // has never synced): keep retrying so the first
+          // sync is picked up without a space switch/reload.
+          scheduleMembersRetry();
+        }
         applyViewerGuard();
         renderView();
         if (canManage(myRole())) return refreshInvites();
@@ -814,6 +870,7 @@
             'local stub — invite links only work on this device.');
           return refreshMembers();
         }
+        scheduleMembersRetry();
         if (err && err.code === 'SIGNED_OUT') {
           setStatus('Sign in (Sync panel) to see members, ' +
             'presence and invites for this space.');
@@ -956,6 +1013,17 @@
         }
       });
       copyBtn.hidden = true;
+      if (state.lastInvite) {
+        // The single-use token is returned once and listed
+        // invites omit it (no email is sent), so the
+        // generated link must survive every re-render —
+        // refreshInvites() right after creation included.
+        email.value = state.lastInvite.email;
+        role.value = state.lastInvite.role;
+        linkOut.value = state.lastInvite.link;
+        linkOut.hidden = false;
+        copyBtn.hidden = false;
+      }
       form.appendChild(email);
       form.appendChild(role);
       form.appendChild(button('Create invite link', function () {
@@ -964,12 +1032,20 @@
           setStatus(checked.errors.join(' '));
           return;
         }
+        var inviteSpaceId = state.spaceId;
         transportReady.then(function (t) {
-          return t.createInvite(state.spaceId, checked.email, checked.role);
+          return t.createInvite(inviteSpaceId, checked.email,
+            checked.role);
         }).then(function (invite) {
+          if (state.spaceId !== inviteSpaceId) return;
           var base = win && win.location
             ? win.location.origin + win.location.pathname : '';
-          linkOut.value = buildInviteLink(base, invite.token);
+          state.lastInvite = {
+            email: checked.email,
+            role: checked.role,
+            link: buildInviteLink(base, invite.token),
+          };
+          linkOut.value = state.lastInvite.link;
           linkOut.hidden = false;
           copyBtn.hidden = false;
           setStatus('Invite created for ' + checked.email + ' (' +
@@ -1175,9 +1251,7 @@
           presenceLayer.appendChild(cursor);
         }
         if (person.selectedNoteId && notes) {
-          var field = notes.querySelector(
-            '[data-note-id="' +
-            person.selectedNoteId.replace(/"/g, '') + '"]');
+          var field = findNoteField(notes, person.selectedNoteId);
           var card = field && field.closest('.note');
           if (card) {
             card.classList.add('collab-selected');
@@ -1250,8 +1324,7 @@
       if (!noteId) return;
       var notes = doc.getElementById('notes');
       if (!notes) return;
-      var field = notes.querySelector(
-        '[data-note-id="' + noteId.replace(/"/g, '') + '"]');
+      var field = findNoteField(notes, noteId);
       var card = field && field.closest('.note');
       if (!card) {
         // The shell re-render after applyRemote is async; retry
@@ -1385,6 +1458,7 @@
       });
       win.setInterval(function () {
         refreshCurrentSpace();
+        maybeRetryMembers();
         heartbeatTick();
         pollOps();
       }, 1000);
@@ -1418,6 +1492,7 @@
     backoffMs: backoffMs,
     viewerBlocks: viewerBlocks,
     isSchemaMissingError: isSchemaMissingError,
+    findNoteField: findNoteField,
     createStubTransport: createStubTransport,
     createLiveTransport: createLiveTransport,
     detectTransport: detectTransport,

@@ -1094,3 +1094,20 @@ content edits ship as a PR here, then the publish step re-runs.
   display names and presence throttle/expiry unchanged.
   `tests/collab.test.cjs` pins the merged shapes. Tier B
   review #798 resumes on the new head. No AWS deploy.
+- 2026-12-28 (board #818): collab frontend Codex P1 fixes on
+  PR #21 — the generated single-use invite link (token returned
+  once, listed invites omit it, no email sent) is kept in mount
+  state and re-rendered across refreshInvites/renderView until
+  a space switch or the next invite, instead of being wiped by
+  the post-create refresh; membership load retries with capped
+  backoff (3s doubling to 30s) while `me` is null, so signing
+  in via the Sync panel, or a space's first sync, picks up
+  members/presence/polling without a space switch or reload;
+  presence/flash note lookup scans `dataset.noteId`
+  (`findNoteField`) instead of interpolating untrusted
+  selectedNoteId/noteId into a querySelector string
+  (backslash/quote ids threw SyntaxError). Viewer guard,
+  invite-accept sign-in, escaped names and presence
+  throttle/expiry unchanged. `tests/collab.test.cjs` pins all
+  three. No AWS deploy; Tier B re-review #798 + fresh Codex
+  review owed on the new head.

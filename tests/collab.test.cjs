@@ -364,6 +364,23 @@ async function main() {
       new Error('Network request failed')), false);
   });
 
+  await check('findNoteField: untrusted ids never enter a selector', () => {
+    const fields = [
+      { dataset: { noteId: 'plain' } },
+      { dataset: { noteId: 'a\\b"c]' } },
+    ];
+    let seenSelector = null;
+    const root = {
+      querySelectorAll: (sel) => { seenSelector = sel; return fields; },
+    };
+    assert.strictEqual(Collab.findNoteField(root, 'a\\b"c]'), fields[1]);
+    assert.strictEqual(seenSelector, '[data-note-id]',
+      'selector is static; the id is compared as data');
+    assert.strictEqual(Collab.findNoteField(root, 'missing'), null);
+    assert.strictEqual(Collab.findNoteField(null, 'plain'), null);
+    assert.strictEqual(Collab.findNoteField(root, null), null);
+  });
+
   await check('mount: viewer guard, presence render, owner invite form', async () => {
     // Minimal fake DOM (same spirit as tests/app.test.cjs) with
     // just enough selector support for collab.js mount paths.
@@ -488,7 +505,8 @@ async function main() {
       click() { (this.listeners.click || []).forEach((fn) => fn({})); }
     }
 
-    async function bootMount(role) {
+    async function bootMount(role, overrides) {
+      overrides = overrides || {};
       const docListeners = {};
       const doc = {
         hidden: false,
@@ -529,7 +547,7 @@ async function main() {
       drag.className = 'drag';
       card.appendChild(drag);
       const title = new El('input', doc);
-      title.dataset.noteId = 'n1';
+      title.dataset.noteId = overrides.noteId || 'n1';
       title.dataset.field = 'title';
       card.appendChild(title);
       const row = new El('div', doc);
@@ -560,19 +578,31 @@ async function main() {
         TrellisModel: { createSpace: (o) => o },
       };
       doc.defaultView = win;
+      let pendingInvites = [];
       const transport = {
         live: true, stub: false,
-        members: () => Promise.resolve(Collab.normalizeMembers({
+        members: overrides.members ||
+          (() => Promise.resolve(Collab.normalizeMembers({
           me: { userId: 'me', role, displayName: 'Me', color: 'leaf' },
           members: [
             { userId: 'me', role, displayName: 'Me', color: 'leaf' },
             { userId: 'u2', role: 'editor', displayName: 'Ada', color: 'clay' },
           ],
-        })),
-        listInvites: () => Promise.resolve([]),
+          }))),
+        listInvites: () => Promise.resolve(pendingInvites),
+        createInvite: (spaceId, email, inviteRole) => {
+          pendingInvites = [{
+            inviteId: 'i1', email, role: inviteRole,
+            expiresAt: Date.now() + 60000,
+          }];
+          return Promise.resolve({
+            inviteId: 'i1', token: 'tok-123', email, role: inviteRole,
+          });
+        },
         heartbeat: () => Promise.resolve([{
           userId: 'u2', displayName: 'Ada', color: 'clay',
-          x: 30, y: 40, selectedNoteId: 'n1', updatedAt: Date.now(),
+          x: 30, y: 40, selectedNoteId: overrides.presenceNoteId || 'n1',
+          updatedAt: Date.now(),
         }]),
         opsSince: () => Promise.resolve(
           { ops: [], headSeq: 0, hasMore: false }),
@@ -590,6 +620,12 @@ async function main() {
         mounted,
       };
     }
+
+    const flush = async () => {
+      for (let i = 0; i < 10; i += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    };
 
     // Viewer: every edit affordance neutralised, presence shown.
     const viewer = await bootMount('viewer');
@@ -629,6 +665,68 @@ async function main() {
     assert.strictEqual(owner.title.readOnly, false);
     assert.ok(owner.collabRoot.textContent.includes('Invite by email'));
     assert.ok(owner.collabRoot.textContent.includes('Create invite link'));
+
+    // Created invite link survives the refreshInvites re-render
+    // (board #818 P1: the single-use token is shown once and
+    // listed invites omit it, so wiping it loses the invite).
+    const emailInput = owner.collabRoot.querySelectorAll('input')
+      .find((n) => n.type === 'email');
+    emailInput.value = 'ada@example.com';
+    owner.collabRoot.querySelectorAll('select')
+      .find((n) => n.attrs['aria-label'] === 'Invite role').value = 'editor';
+    owner.collabRoot.querySelectorAll('button')
+      .find((n) => n.textContent === 'Create invite link').click();
+    await flush();
+    assert.ok(owner.collabRoot.textContent.includes('Pending invites'),
+      'post-create refresh re-rendered the panel');
+    const linkInput = owner.collabRoot.querySelectorAll('input')
+      .find((n) => n.value.includes('invite=tok-123'));
+    assert.ok(linkInput, 'generated invite link survives re-render');
+    assert.strictEqual(linkInput.hidden, false);
+    const copyBtn = owner.collabRoot.querySelectorAll('button')
+      .find((n) => n.textContent === 'Copy invite link');
+    assert.strictEqual(copyBtn.hidden, false);
+
+    // Membership retries after sign-in without a space switch
+    // or reload (board #818 P1: signed-out load left me null
+    // and nothing re-asked).
+    let memberCalls = 0;
+    const retry = await bootMount('owner', {
+      members: () => {
+        memberCalls += 1;
+        if (memberCalls === 1) {
+          const err = new Error('Sign in to use collaboration.');
+          err.code = 'SIGNED_OUT';
+          return Promise.reject(err);
+        }
+        return Promise.resolve(Collab.normalizeMembers({
+          me: { userId: 'me', role: 'owner', displayName: 'Me', color: 'leaf' },
+          members: [
+            { userId: 'me', role: 'owner', displayName: 'Me', color: 'leaf' },
+          ],
+        }));
+      },
+    });
+    assert.ok(!retry.collabRoot.textContent.includes('Invite by email'),
+      'signed out: no owner invite form yet');
+    assert.ok(retry.mounted.state.membersRetryAt > Date.now(),
+      'membership retry scheduled with backoff');
+    retry.mounted.state.membersRetryAt = 0; // backoff elapsed; user signed in
+    retry.tick();
+    await flush();
+    assert.strictEqual(memberCalls, 2, 'tick retried members()');
+    assert.ok(retry.collabRoot.textContent.includes('Invite by email'),
+      'membership picked up without space switch/reload');
+
+    // Backslash/quote-bearing presence note id matches by
+    // dataset scan instead of throwing in querySelector.
+    const tricky = await bootMount('viewer', {
+      noteId: 'n\\1"', presenceNoteId: 'n\\1"',
+    });
+    tricky.tick();
+    await flush();
+    assert.ok(tricky.card.classList.contains('collab-selected'),
+      'untrusted selectedNoteId matched safely');
   });
 
 
