@@ -286,19 +286,25 @@ untouched. It discovers the current space from the spaces rail
 (button order = `listSpaces` order, name-verified — never
 guesses), applies pulled ops through public storage
 `applyRemote`, and re-renders by re-selecting the current
-space. Backend contract it stubs against (lane board #793,
-parallel build; rebase/rename here if that lane lands
-different names): authenticated AppSync `spaceMembers`
-(`{me, members}` of `{userId, role owner|editor|viewer,
-displayName, color}`), `createSpaceInvite(spaceId, email,
+space. Backend contract (lane board #793, merged PR #20 at
+main 951437f; frontend aligned board #815/#816): authenticated
+AppSync `listSpaceMembers(spaceId)` returning a bare
+`[SpaceMemberInfo]` array (owner first; `{spaceId, userId,
+role owner|editor|viewer, displayName, color, joinedAt}` —
+no `me`, the client picks its row by Cognito sub from the ID
+token, UI identity only), `createSpaceInvite(spaceId, email,
 role editor|viewer)` returning the single-use token once,
-`listSpaceInvites` / `revokeSpaceInvite`,
-`acceptSpaceInvite(token)` (server binds the invited email;
-sign-in required), `setSpaceMemberRole` /
-`removeSpaceMember` (owner-only), and
-`heartbeatPresence(spaceId, x, y, selectedNoteId)` returning
-`{presence: [{userId, displayName, color, x, y,
-selectedNoteId, updatedAt}]}`. Live apply polls the existing
+`listSpaceInvites` / `revokeSpaceInvite(spaceId, inviteId)`,
+`acceptSpaceInvite(token)` returning `SpaceMemberInfo`
+(server binds the invited email; sign-in required; no
+spaceName — accepted spaces materialise as "Shared garden"
+until sync renames), `updateSpaceMember(spaceId, userId:
+String!, role)` / `removeSpaceMember(spaceId, userId:
+String!)` (owner-only role/remove), and
+`heartbeatPresence(spaceId, cursorX, cursorY,
+selectedNoteId)` returning `{throttled, presence:
+[{spaceId, userId, displayName, color, cursorX, cursorY,
+selectedNoteId, heartbeatAt}]}`. Live apply polls the existing
 `opsSince` cursor every 3s while a shared space is open
 (subscription `onOp` is an optimization only; cursor pull is
 correctness), flashes the touched note and shows an activity
@@ -981,3 +987,110 @@ content edits ship as a PR here, then the publish step re-runs.
   activity/viewer logic, stub invite lifecycle, live
   transport shapes and a fake-DOM mount smoke. Tier B
   (auth-adjacent). No AWS deploy.
+- 2026-12-28 (board #795): collab convergence contracts pinned by
+  `tests/collab-convergence.test.cjs` — multi-actor simulation over
+  the real Storage + Sync client stack against the mock transport's
+  server contract (per-space monotonic `seq` total order, opId
+  dedupe, cursor pages). Contracts asserted: after all actors push
+  and pull to the same headSeq, replicas hold byte-identical
+  canonical state, equal to a from-scratch replay of the
+  seq-ordered log; same-field and move-vs-move conflicts resolve
+  last-writer-wins by seq (push order flips the winner — HLC/device
+  never arbitrate), disjoint fields merge; concurrent create of
+  one noteId keeps the first seq; tombstones drop later edits and
+  branch adds into a deleted note, children re-parent onto the
+  deleted note's parent (delete-vs-edit outcome differs by seq
+  order, replicas still agree); cycle-creating branch adds are
+  rejected identically everywhere, including the optimistic
+  originator rebasing its losing op away; duplicate push dedupes
+  by opId and full-log redelivery is a no-op; gapped/out-of-order
+  delivery holds the cursor at the gap and refill converges;
+  three-actor online/offline interleavings and a >1-batch offline
+  queue (120 ops) drain and converge. No `amplify/**` or
+  `public/js` changes; live two-account convergence against the
+  deployed backend still owed once #793/#794 land. Also added
+  `SUBMISSION.md`: hackathon checklist only (submit by 2027-01-14,
+  deadline 2027-01-15 23:59 PT; video <3min, ~500-word article,
+  live URL, public repo + OSI licence, owner-local proof bundle),
+  owner decisions flagged (category tag, Admins, takedown email,
+  licence wording, deploy/billing owner) and pre-submit cleanup
+  (delete sandboxes, budget screenshot, final clean deploy from
+  main, signed-out smoke). No AWS deploy.
+- 2026-12-28 (board #801, advisory #799 Finding 1 on PR #20):
+  collab member writes are now conditional on the row state
+  read (`memberExpectation` in `shared/collab-core.mjs`,
+  `memberCondition` in the collab handler): update puts require
+  `attribute_exists(spaceId)` + unchanged `updatedAt`
+  (`attribute_not_exists(spaceId)` only for owner-profile
+  creation), and the accept-invite transaction put is
+  conditioned the same way, so an in-flight profile update
+  cannot resurrect a removed member and an in-flight accept
+  cannot revert a concurrent demotion; both paths re-read and
+  retry on a failed condition (deleted row = `NOT_FOUND`,
+  spent invite = `INVITE_INVALID`). Invite-rotation comment
+  softened: rotation is best-effort because pending invites are
+  listed via the eventually consistent space-index GSI, so a
+  just-created token can briefly stay live beside its
+  replacement. Race regression check in
+  `tests/collab-backend.test.cjs` (delete/demote between read
+  and put, demote between read and accept, owner-profile
+  creation race) plus handler condition pins. No AWS deploy.
+- 2026-12-28 (board #803, Codex P1 on PR #20, expanded #801
+  scope): invite rotation is now atomic via a canonical
+  current-invite row. New internal table
+  `SpaceInviteCurrent(spaceId, email, currentTokenHash, …,
+  TTL expiresAtEpoch)`; `createSpaceInvite` writes the invite
+  row + canonical pointer in one DynamoDB transaction (GSI
+  enumeration of pending invites is cleanup/cap only, never
+  the safety mechanism), and `acceptSpaceInvite` re-reads the
+  canonical row strongly consistently per attempt and
+  conditions its transaction on the pointer still naming the
+  presented token (legacy invites with no canonical row
+  condition on it still being absent, so a mid-accept rotation
+  cancels and the retry reports `INVITE_INVALID`). Revoke and
+  owner-consume delete the canonical row only when it still
+  points at the revoked token. A rotated-away editor token is
+  therefore dead the moment a viewer replacement lands, even
+  if the old row was never visible through the eventually
+  consistent space-index GSI; concurrent creates linearize at
+  the canonical transaction, last writer redeemable only.
+  Presence heartbeat writes are now conditional on no fresher
+  heartbeat having landed (`heartbeatAt < :heartbeatAt`), stale
+  writes report throttled. Regression check in
+  `tests/collab-backend.test.cjs` (rotation before GSI
+  visibility, concurrent creates, rotation mid-accept, legacy
+  invite rotation, revoke clears canonical, presence race)
+  plus handler/backend wiring pins. Code only, no AWS deploy;
+  PR #20 re-review + fresh Codex review owed on #797.
+- 2026-12-28 (board #810, Codex P1x2 on PR #20 head 9928d0b):
+  canonical invite row is now retained as a consumed/revoked
+  tombstone on accept/revoke/owner-consume (status field,
+  TTL a full invite lifetime past the spend) instead of being
+  deleted, so a GSI-lagged superseded token can no longer read
+  as a pre-#803 legacy invite and redeem after its replacement
+  was accepted or revoked; re-inviting overwrites the tombstone.
+  Member rows carry a `revision` re-minted on every successful
+  write (update + accept) and the conditional put pins it
+  alongside `updatedAt` (legacy rows: `attribute_not_exists`
+  for both, first new write stamps a revision), so a
+  same-millisecond demotion fails a stale self-profile/accept
+  write instead of being reverted. Regression check in
+  `tests/collab-backend.test.cjs` (GSI-hidden rotate ->
+  accept/revoke replacement -> old token still invalid;
+  frozen-clock revision churn; same-ms demotion vs profile
+  put and vs accept) plus handler condition/tombstone pins.
+  Code only, no AWS deploy; PR #20 re-review + fresh Codex
+  review owed on #797.
+- 2026-12-28 (board #815/#816): collab frontend rebased onto
+  main 951437f (PR #20 collab backend merged) by merging main
+  into the PR #21 branch (no force-push) and aligning every
+  frontend operation name/shape to the merged backend:
+  `listSpaceMembers` bare array with `me` derived from the
+  ID-token sub, `updateSpaceMember` (userId String!),
+  `acceptSpaceInvite` returning SpaceMemberInfo (no
+  spaceName), heartbeat `cursorX/cursorY/selectedNoteId`
+  returning `{throttled, presence[].heartbeatAt}`.
+  Viewer read-only guard, invite-accept sign-in, escaped
+  display names and presence throttle/expiry unchanged.
+  `tests/collab.test.cjs` pins the merged shapes. Tier B
+  review #798 resumes on the new head. No AWS deploy.

@@ -15,10 +15,11 @@
  * UI honesty only — the backend role check on appendOps is
  * the enforcement (viewers pull/subscribe, never append).
  *
- * Transport contract (backend lane board #793, parallel build):
- * AppSync operations spaceMembers / createSpaceInvite /
- * listSpaceInvites / revokeSpaceInvite / acceptSpaceInvite /
- * setSpaceMemberRole / removeSpaceMember / heartbeatPresence,
+ * Transport contract (backend lane board #793, merged PR #20;
+ * aligned board #815/#816): AppSync operations
+ * listSpaceMembers / createSpaceInvite / listSpaceInvites /
+ * revokeSpaceInvite / acceptSpaceInvite / updateSpaceMember /
+ * removeSpaceMember / heartbeatPresence,
  * all authenticated, plus the existing opsSince cursor pull
  * for live apply (subscription onOp is an optimization only;
  * cursor pull is the correctness path, so this client polls
@@ -112,22 +113,52 @@
   }
 
   // Whitelist projection: emails/owner ids in a leaky response
-  // never reach the DOM. `me` is the caller's own member row.
-  function normalizeMembers(payload) {
-    payload = payload || {};
+  // never reach the DOM. Merged backend listSpaceMembers returns
+  // a bare member array (owner first, no `me`); the caller's row
+  // is the one matching selfId (Cognito sub from the ID token).
+  // The stub's {me, members} shape is still accepted.
+  function normalizeMembers(payload, selfId) {
+    var rows = Array.isArray(payload) ? payload
+      : (payload && Array.isArray(payload.members)
+        ? payload.members : []);
     var seen = Object.create(null);
     var members = [];
-    (Array.isArray(payload.members) ? payload.members : [])
-      .forEach(function (raw) {
-        var member = normalizeMember(raw);
-        if (member && !seen[member.userId]) {
-          seen[member.userId] = true;
-          members.push(member);
-        }
+    rows.forEach(function (raw) {
+      var member = normalizeMember(raw);
+      if (member && !seen[member.userId]) {
+        seen[member.userId] = true;
+        members.push(member);
+      }
+    });
+    var me = null;
+    if (selfId) {
+      members.forEach(function (member) {
+        if (member.userId === selfId) me = member;
       });
-    var me = normalizeMember(payload.me);
-    if (me && !seen[me.userId]) members.unshift(me);
+    }
+    if (!me && payload && !Array.isArray(payload)) {
+      me = normalizeMember(payload.me);
+      if (me && !seen[me.userId]) members.unshift(me);
+    }
     return { me: me, members: members };
+  }
+
+  // Cognito sub from an ID token, UI identity only (the backend
+  // verifies the token and enforces roles). Null on any doubt.
+  function subjectFromIdToken(token) {
+    if (typeof token !== 'string') return null;
+    var parts = token.split('.');
+    if (parts.length !== 3) return null;
+    try {
+      var b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+      while (b64.length % 4) b64 += '=';
+      var json = typeof atob === 'function'
+        ? atob(b64)
+        : Buffer.from(b64, 'base64').toString('utf8');
+      var claims = JSON.parse(json);
+      return typeof claims.sub === 'string' && claims.sub
+        ? claims.sub : null;
+    } catch (err) { return null; }
   }
 
   function canEdit(role) { return role === 'owner' || role === 'editor'; }
@@ -178,9 +209,10 @@
       if (!raw || typeof raw !== 'object') return;
       if (typeof raw.userId !== 'string' || !raw.userId) return;
       if (raw.userId === selfId || seen[raw.userId]) return;
-      var updatedAt = typeof raw.updatedAt === 'number'
-        ? raw.updatedAt
-        : Date.parse(raw.updatedAt);
+      var stamp = raw.updatedAt != null ? raw.updatedAt
+        : raw.heartbeatAt;
+      var updatedAt = typeof stamp === 'number'
+        ? stamp : Date.parse(stamp);
       if (!isFinite(updatedAt)) return;
       if (updatedAt > now) updatedAt = now;
       if (now - updatedAt > PRESENCE_TTL_MS) return;
@@ -189,8 +221,8 @@
         userId: raw.userId,
         displayName: sanitizeDisplayName(raw.displayName),
         color: sanitizeColor(raw.color),
-        x: clampCoord(raw.x),
-        y: clampCoord(raw.y),
+        x: clampCoord(raw.x != null ? raw.x : raw.cursorX),
+        y: clampCoord(raw.y != null ? raw.y : raw.cursorY),
         selectedNoteId: typeof raw.selectedNoteId === 'string' &&
           raw.selectedNoteId.length <= 200 ? raw.selectedNoteId : null,
         updatedAt: updatedAt,
@@ -426,11 +458,10 @@
 
   /* ---------- live transport (board #793 contract) ---------- */
 
-  var MEMBER_FIELDS = 'userId role displayName color';
+  var MEMBER_FIELDS = 'spaceId userId role displayName color joinedAt';
   var QUERIES = {
-    members: 'query SpaceMembers($spaceId: ID!) { spaceMembers' +
-      '(spaceId: $spaceId) { me { ' + MEMBER_FIELDS + ' } members { ' +
-      MEMBER_FIELDS + ' } } }',
+    members: 'query ListSpaceMembers($spaceId: ID!) { listSpaceMembers' +
+      '(spaceId: $spaceId) { ' + MEMBER_FIELDS + ' } }',
     createInvite: 'mutation CreateSpaceInvite($spaceId: ID!, ' +
       '$email: String!, $role: String!) { createSpaceInvite' +
       '(spaceId: $spaceId, email: $email, role: $role) ' +
@@ -441,19 +472,20 @@
       '$inviteId: ID!) { revokeSpaceInvite(spaceId: $spaceId, ' +
       'inviteId: $inviteId) { inviteId revoked } }',
     acceptInvite: 'mutation AcceptSpaceInvite($token: String!) ' +
-      '{ acceptSpaceInvite(token: $token) { spaceId role spaceName } }',
-    setRole: 'mutation SetSpaceMemberRole($spaceId: ID!, ' +
-      '$userId: ID!, $role: String!) { setSpaceMemberRole' +
+      '{ acceptSpaceInvite(token: $token) { ' + MEMBER_FIELDS + ' } }',
+    setRole: 'mutation UpdateSpaceMember($spaceId: ID!, ' +
+      '$userId: String!, $role: String) { updateSpaceMember' +
       '(spaceId: $spaceId, userId: $userId, role: $role) ' +
-      '{ userId role } }',
+      '{ ' + MEMBER_FIELDS + ' } }',
     removeMember: 'mutation RemoveSpaceMember($spaceId: ID!, ' +
-      '$userId: ID!) { removeSpaceMember(spaceId: $spaceId, ' +
-      'userId: $userId) { userId removed } }',
-    heartbeat: 'mutation HeartbeatPresence($spaceId: ID!, $x: Int, ' +
-      '$y: Int, $selectedNoteId: ID) { heartbeatPresence' +
-      '(spaceId: $spaceId, x: $x, y: $y, ' +
-      'selectedNoteId: $selectedNoteId) { presence { userId ' +
-      'displayName color x y selectedNoteId updatedAt } } }',
+      '$userId: String!) { removeSpaceMember(spaceId: $spaceId, ' +
+      'userId: $userId) { spaceId userId removed } }',
+    heartbeat: 'mutation HeartbeatPresence($spaceId: ID!, ' +
+      '$cursorX: Float, $cursorY: Float, $selectedNoteId: String) ' +
+      '{ heartbeatPresence(spaceId: $spaceId, cursorX: $cursorX, ' +
+      'cursorY: $cursorY, selectedNoteId: $selectedNoteId) ' +
+      '{ throttled presence { spaceId userId displayName color ' +
+      'cursorX cursorY selectedNoteId heartbeatAt } } }',
     // Existing P1 query, same shape backend.js uses.
     opsSince: 'query OpsSince($spaceId: ID!, $cursorSeq: Int, ' +
       '$limit: Int) { opsSince(spaceId: $spaceId, ' +
@@ -527,10 +559,14 @@
       live: true,
       stub: false,
       members: function (spaceId) {
-        return graphql(QUERIES.members, { spaceId: spaceId })
-          .then(function (data) {
-            return normalizeMembers(data.spaceMembers || {});
-          });
+        return getIdToken().then(function (idToken) {
+          var selfId = subjectFromIdToken(idToken);
+          return graphql(QUERIES.members, { spaceId: spaceId })
+            .then(function (data) {
+              return normalizeMembers(
+                data.listSpaceMembers || [], selfId);
+            });
+        });
       },
       createInvite: function (spaceId, email, role) {
         var checked = validateInvite(email, role);
@@ -559,7 +595,7 @@
       setRole: function (spaceId, userId, role) {
         return graphql(QUERIES.setRole, {
           spaceId: spaceId, userId: userId, role: role,
-        }).then(function (data) { return data.setSpaceMemberRole || {}; });
+        }).then(function (data) { return data.updateSpaceMember || {}; });
       },
       removeMember: function (spaceId, userId) {
         return graphql(QUERIES.removeMember, {
@@ -570,8 +606,8 @@
         presence = presence || {};
         return graphql(QUERIES.heartbeat, {
           spaceId: spaceId,
-          x: clampCoord(presence.x),
-          y: clampCoord(presence.y),
+          cursorX: clampCoord(presence.x),
+          cursorY: clampCoord(presence.y),
           selectedNoteId: presence.selectedNoteId || null,
         }).then(function (data) {
           var result = data.heartbeatPresence || {};
@@ -1370,6 +1406,7 @@
     sanitizeColor: sanitizeColor,
     normalizeMember: normalizeMember,
     normalizeMembers: normalizeMembers,
+    subjectFromIdToken: subjectFromIdToken,
     canEdit: canEdit,
     canManage: canManage,
     validateInvite: validateInvite,

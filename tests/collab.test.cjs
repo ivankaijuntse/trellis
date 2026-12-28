@@ -54,6 +54,19 @@ async function main() {
     assert.strictEqual(out.members[1].color, '#437c48',
       'non-allowlisted colour falls back to palette leaf');
     assert.ok(!JSON.stringify(out).includes('@example.com'));
+    // Merged backend (board #815/#816): bare array, me by sub.
+    const live = Collab.normalizeMembers([
+      { userId: 'u1', role: 'owner', displayName: 'Wren', color: 'petal' },
+      { userId: 'u2', role: 'viewer', displayName: 'Ada', color: 'clay' },
+    ], 'u2');
+    assert.strictEqual(live.me.userId, 'u2');
+    assert.strictEqual(live.me.role, 'viewer');
+    assert.strictEqual(Collab.normalizeMembers([], 'u9').me, null);
+    const jwt = 'h.' + Buffer.from(JSON.stringify({ sub: 'u2' }))
+      .toString('base64url') + '.s';
+    assert.strictEqual(Collab.subjectFromIdToken(jwt), 'u2');
+    assert.strictEqual(Collab.subjectFromIdToken('id-token-123'), null);
+    assert.strictEqual(Collab.subjectFromIdToken(null), null);
   });
 
   await check('display name / colour sanitizers cap and allowlist', () => {
@@ -115,6 +128,14 @@ async function main() {
     ], { now, selfId: 'me' });
     assert.deepStrictEqual(out.map((p) => p.userId), ['u2', 'u4', 'u5']);
     assert.strictEqual(out[0].x, 124);
+    const backend = Collab.normalizePresence([{
+      userId: 'u9', displayName: 'Bo', color: 'dew',
+      cursorX: 7, cursorY: 8, selectedNoteId: 'n2',
+      heartbeatAt: now - 1000,
+    }], { now, selfId: 'me' });
+    assert.deepStrictEqual(
+      [backend[0].x, backend[0].y, backend[0].updatedAt],
+      [7, 8, now - 1000], 'backend cursor/heartbeatAt names mapped');
     assert.strictEqual(out[0].y, 0);
     assert.strictEqual(out[0].fading, false);
     assert.strictEqual(out[1].x, null);
@@ -227,22 +248,29 @@ async function main() {
       const body = JSON.parse(init.body);
       calls.push({ url, headers: init.headers, body });
       let data = {};
-      if (body.query.includes('spaceMembers')) {
+      if (body.query.includes('listSpaceMembers')) {
         data = {
-          spaceMembers: {
-            me: { userId: 'u1', role: 'editor', displayName: 'Wren', color: 'dew' },
-            members: [
-              { userId: 'u1', role: 'editor', displayName: 'Wren', color: 'dew' },
-              { userId: 'u2', role: 'viewer', displayName: 'Ada', color: 'clay' },
-            ],
-          },
+          listSpaceMembers: [
+            { spaceId: 's1', userId: 'u1', role: 'editor', displayName: 'Wren', color: 'dew', joinedAt: 't' },
+            { spaceId: 's1', userId: 'u2', role: 'viewer', displayName: 'Ada', color: 'clay', joinedAt: 't' },
+          ],
         };
+      } else if (body.query.includes('updateSpaceMember')) {
+        data = { updateSpaceMember: {
+          spaceId: 's1', userId: 'u2', role: 'editor',
+          displayName: 'Ada', color: 'clay', joinedAt: 't' } };
+      } else if (body.query.includes('acceptSpaceInvite')) {
+        data = { acceptSpaceInvite: {
+          spaceId: 's1', userId: 'u1', role: 'viewer',
+          displayName: null, color: null, joinedAt: 't' } };
       } else if (body.query.includes('heartbeatPresence')) {
         data = {
           heartbeatPresence: {
+            throttled: false,
             presence: [{
-              userId: 'u2', displayName: 'Ada', color: 'clay',
-              x: 10, y: 20, selectedNoteId: 'n1', updatedAt: 123,
+              spaceId: 's1', userId: 'u2', displayName: 'Ada',
+              color: 'clay', cursorX: 10, cursorY: 20,
+              selectedNoteId: 'n1', heartbeatAt: 123,
             }],
           },
         };
@@ -270,28 +298,39 @@ async function main() {
         json: () => Promise.resolve({ data }),
       });
     };
+    const idToken = 'h.' + Buffer.from(
+      JSON.stringify({ sub: 'u1' })).toString('base64url') + '.s';
     const live = Collab.createLiveTransport({
       config: { graphqlUrl: 'https://example.appsync.test/graphql' },
       fetch: fetchMock,
-      getIdToken: () => Promise.resolve('id-token-123'),
+      getIdToken: () => Promise.resolve(idToken),
     });
     const members = await live.members('s1');
-    assert.strictEqual(members.me.role, 'editor');
+    assert.strictEqual(members.me.role, 'editor',
+      'me derived from ID-token sub against member array');
     assert.strictEqual(members.members.length, 2);
     const presence = await live.heartbeat('s1',
       { x: 5.4, y: -1, selectedNoteId: 'n9' });
     assert.strictEqual(presence[0].userId, 'u2');
     assert.deepStrictEqual(calls[1].body.variables,
-      { spaceId: 's1', x: 5, y: 0, selectedNoteId: 'n9' },
-      'heartbeat coords clamped to ints');
+      { spaceId: 's1', cursorX: 5, cursorY: 0, selectedNoteId: 'n9' },
+      'heartbeat uses backend cursorX/cursorY names');
+    const role = await live.setRole('s1', 'u2', 'editor');
+    assert.strictEqual(role.role, 'editor');
+    assert.ok(calls[2].body.query.includes('updateSpaceMember'));
+    const accepted = await live.acceptInvite('tok');
+    assert.deepStrictEqual(
+      [accepted.spaceId, accepted.role], ['s1', 'viewer']);
+    assert.ok(!calls[3].body.query.includes('spaceName'),
+      'accept returns SpaceMemberInfo, no spaceName field');
     const page = await live.opsSince('s1', 1, 200);
     assert.strictEqual(page.ops[0].actorId, 'u2',
       'AWSJSON-string ops parsed back');
     const invite = await live.createInvite('s1', 'Ada@Example.com', 'viewer');
     assert.strictEqual(invite.token, 'secret-token');
-    assert.strictEqual(calls[3].body.variables.email, 'ada@example.com');
+    assert.strictEqual(calls[5].body.variables.email, 'ada@example.com');
     for (const call of calls) {
-      assert.strictEqual(call.headers.Authorization, 'id-token-123');
+      assert.strictEqual(call.headers.Authorization, idToken);
     }
   });
 
@@ -311,7 +350,7 @@ async function main() {
         json: () => Promise.resolve({
           errors: [{
             errorType: 'ValidationError',
-            message: 'Cannot query field "spaceMembers" on type "Query".',
+            message: 'Cannot query field "listSpaceMembers" on type "Query".',
           }],
         }),
       }),

@@ -1519,8 +1519,9 @@ async function main() {
     assert.ok(!data.includes('allow.publicApiKey('), 'no API-key mode');
     assert.strictEqual((data.match(/allow\.guest\(\)/g) || []).length, 4);
     assert.strictEqual((data.match(/allow\.groups\(\['Admins'\]\)/g) || []).length, 4);
-    // appendOps/opsSince + publish/unpublish/myGardens + 4 guest ops.
-    assert.strictEqual((data.match(/allow\.authenticated\(\)/g) || []).length, 9);
+    // appendOps/opsSince + publish/unpublish/myGardens + 4 guest ops
+    // + 9 collab ops + onOp (board #793).
+    assert.strictEqual((data.match(/allow\.authenticated\(\)/g) || []).length, 19);
     assert.strictEqual((data.match(/allow\.owner\(\)\.identityClaim\('sub'\)/g) || []).length, 1);
     const backend = read('amplify/backend.ts');
     for (const table of ['PublicGarden', 'PublicNote', 'PublicEdge', 'SearchToken', 'Report', 'GardenQuota']) {
