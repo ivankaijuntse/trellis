@@ -1020,3 +1020,41 @@ content edits ship as a PR here, then the publish step re-runs.
   put and vs accept) plus handler condition/tombstone pins.
   Code only, no AWS deploy; PR #20 re-review + fresh Codex
   review owed on #797.
+- 2026-12-28 (board #814, Codex P2 on PR #20 head 149563e):
+  member cap is atomic. A per-space counter row in the
+  SpaceMember table (sentinel userId `__member_count__`, never
+  listed/updatable/removable as a member) is incremented
+  inside the acceptInvite transaction conditioned on
+  `memberCount < 100` (seeded from the strongly consistent
+  member list via `if_not_exists` on first use) and
+  decremented inside the removeSpaceMember transaction
+  (conditioned member delete, so a double-remove cannot free
+  a phantom seat). Concurrent accepts at 99 non-owner members
+  now linearize on the counter: one takes the last seat, the
+  other cancels with its invite unspent and reports QUOTA;
+  existing-member re-accept takes no seat. A removal racing
+  the counter seed can only overcount by one. Regression
+  check in `tests/collab-backend.test.cjs` (concurrent
+  accepts at 99, loser invite redeemable after a removal,
+  re-accept at cap, counter row pinned) plus handler
+  condition pins. Code only, no AWS deploy; Tier B integrator
+  review + fresh @codex review owed before merge.
+- 2026-12-28 (board #819, Codex P2 on PR #22 head a120a97):
+  removeSpaceMember no longer reports NOT_FOUND on a
+  transaction conflict. The handler's deleteMember inspected
+  no cancel reason, so concurrent removes or a remove racing
+  an accept — conflicting on the shared member-count counter
+  row — cancelled as TransactionConflict and read as
+  already-removed while the member retained access. It now
+  reads CancellationReasons: TransactionConflict retries
+  boundedly (3 attempts, counter re-read each time so a
+  counter seeded by the racing accept is still decremented),
+  false is reserved for the member delete's own
+  ConditionalCheckFailed, and any other cancel (or a conflict
+  outliving the bound) throws. Atomic cap semantics unchanged:
+  conditioned delete + decrement in one transaction, no double
+  decrement, no phantom seat. Handler pins in
+  `tests/collab-backend.test.cjs` (conflict-retry vs
+  condition-false, no blanket cancel-as-not-found). Code only,
+  no AWS deploy; PR #22 re-review (#817) + fresh @codex review
+  owed before merge.

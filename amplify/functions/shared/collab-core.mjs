@@ -34,6 +34,16 @@
  *   through the eventually consistent space-index GSI, which can
  *   miss a just-created invite and leave a rotated-away (e.g.
  *   editor) token redeemable after a downgrade to viewer.
+ * - The member cap is atomic (board #814): a per-space counter
+ *   row in the SpaceMember table (userId MEMBER_COUNT_USER_ID,
+ *   never a real member) is incremented inside the accept
+ *   transaction, conditioned on memberCount < MAX, and
+ *   decremented inside the remove transaction. The counter is
+ *   seeded from the strongly consistent member list on first
+ *   use; concurrent first accepts linearize on that one row,
+ *   so two accepts at 99 non-owner members cannot both pass.
+ *   A removal racing the seed can only overcount by one (cap
+ *   reached one early), never undercount.
  * - Presence is ephemeral: heartbeat throttled server-side to at
  *   most one write per 2s per member, rows expire after 30s
  *   (DynamoDB TTL plus a read-time heartbeat filter, since TTL
@@ -47,6 +57,10 @@ export const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const PRESENCE_TTL_MS = 30 * 1000;
 export const PRESENCE_MIN_INTERVAL_MS = 2 * 1000;
 export const MAX_MEMBERS_PER_SPACE = 100;
+// Sentinel userId of the per-space member-count counter row
+// (board #814). Never a Cognito sub, never listed as a member,
+// never updatable/removable through the member operations.
+export const MEMBER_COUNT_USER_ID = '__member_count__';
 export const MAX_PENDING_INVITES_PER_SPACE = 50;
 export const MEMBER_ROLES = ['owner', 'editor', 'viewer'];
 export const INVITABLE_ROLES = ['editor', 'viewer'];
@@ -252,7 +266,8 @@ export function createCollabService({ store, getSpace, now, randomToken, randomI
       joinedAt: ownerRow ? ownerRow.joinedAt : space.createdAt ?? null,
     });
     const members = rows
-      .filter((row) => row.userId !== space.owner)
+      .filter((row) => row.userId !== space.owner &&
+        row.userId !== MEMBER_COUNT_USER_ID)
       .sort((a, b) =>
         String(a.joinedAt || '').localeCompare(String(b.joinedAt || '')) ||
         a.userId.localeCompare(b.userId))
@@ -451,12 +466,41 @@ export function createCollabService({ store, getSpace, now, randomToken, randomI
         throw codedError('INVITE_INVALID', 'invite link is invalid or expired');
       }
       const existing = await store.getMember(invite.spaceId, caller.userId);
+      // Member cap (board #814): this list read is only the
+      // fast-path QUOTA check and the counter seed. The cap
+      // itself is enforced atomically in the accept
+      // transaction, which increments the per-space counter
+      // row conditioned on memberCount < MAX (memberCap
+      // below): two concurrent accepts at 99 non-owner
+      // members both pass this read, but only one's
+      // transaction can take the counter 99 -> 100; the other
+      // cancels, retries, sees the full count here and
+      // reports QUOTA with its invite unspent. The effective
+      // count is max(actual, counter) so a counter seeded
+      // high by a racing removal still reports QUOTA instead
+      // of retrying to TRANSIENT. Existing members re-accept
+      // without touching the counter (no new seat).
+      let memberCap = null;
       if (!existing) {
         const members = await store.listMembers(invite.spaceId);
-        const count = members.filter((r) => r.userId !== space.owner).length;
-        if (count >= MAX_MEMBERS_PER_SPACE) {
+        const count = members.filter((r) =>
+          r.userId !== space.owner &&
+          r.userId !== MEMBER_COUNT_USER_ID).length;
+        const counter = members.find(
+          (r) => r.userId === MEMBER_COUNT_USER_ID);
+        const effective = Math.max(
+          count,
+          counter && typeof counter.memberCount === 'number'
+            ? counter.memberCount : count);
+        if (effective >= MAX_MEMBERS_PER_SPACE) {
           throw codedError('QUOTA', 'this space has too many members');
         }
+        memberCap = {
+          spaceId: invite.spaceId,
+          userId: MEMBER_COUNT_USER_ID,
+          max: MAX_MEMBERS_PER_SPACE,
+          seed: count,
+        };
       }
       // Accepting never downgrades an existing membership.
       const role = existing && existing.role === 'editor' ? 'editor' : invite.role;
@@ -486,6 +530,7 @@ export function createCollabService({ store, getSpace, now, randomToken, randomI
         nowEpoch: Math.floor(attemptMs / 1000),
         member,
         expectedMember: memberExpectation(existing),
+        memberCap,
         canonical: {
           spaceId: invite.spaceId,
           email: invite.email,
@@ -514,6 +559,9 @@ export function createCollabService({ store, getSpace, now, randomToken, randomI
     const spaceId = validateSpaceId(args.spaceId);
     if (typeof args.userId !== 'string' || !args.userId) {
       throw codedError('BAD_REQUEST', 'userId is required');
+    }
+    if (args.userId === MEMBER_COUNT_USER_ID) {
+      throw codedError('NOT_FOUND', 'no such member');
     }
     const { space, role: callerRole } = await requireMember(spaceId, caller.userId);
     const isOwner = callerRole === 'owner';
@@ -572,6 +620,9 @@ export function createCollabService({ store, getSpace, now, randomToken, randomI
       throw codedError('BAD_REQUEST', 'userId is required');
     }
     const { space, role: callerRole } = await requireMember(spaceId, caller.userId);
+    if (args.userId === MEMBER_COUNT_USER_ID) {
+      throw codedError('NOT_FOUND', 'no such member');
+    }
     if (args.userId === space.owner) {
       throw codedError('BAD_REQUEST', 'the owner cannot be removed');
     }
@@ -580,7 +631,17 @@ export function createCollabService({ store, getSpace, now, randomToken, randomI
     }
     const existing = await store.getMember(spaceId, args.userId);
     if (!existing) throw codedError('NOT_FOUND', 'no such member');
-    await store.deleteMember(spaceId, args.userId);
+    // Delete + counter decrement land in one transaction in
+    // the adapter (board #814), conditioned on the member row
+    // still existing, so a double-remove cannot decrement
+    // twice and free a phantom seat.
+    const deleted = await store.deleteMember(spaceId, args.userId, {
+      decrementMemberCount: true,
+      memberCountUserId: MEMBER_COUNT_USER_ID,
+    });
+    if (deleted === false) {
+      throw codedError('NOT_FOUND', 'no such member');
+    }
     await store.deletePresence(spaceId, args.userId);
     return { spaceId, userId: args.userId, removed: true };
   }
