@@ -48,3 +48,15 @@ publish/admin with your signed-in session); without one it
 runs against a clearly labelled local demo stub and nothing
 leaves the device. See `NOTES.md` (boards #720/#721/#722) for
 the backend, UI and snapshot contracts.
+
+## Collaboration
+
+The Collaborators panel (`public/js/collab.js`) offers
+invite/member management, presence cursors and selection,
+live remote edits with attribution, and a read-only viewer
+role for shared spaces. It talks to the collab backend
+operations when a deployed `amplify_outputs.json` provides
+them; until that backend is deployed it runs against a
+clearly labelled local demo stub and invite links only work
+on the same device. See `NOTES.md` (board #794) for the
+contract.

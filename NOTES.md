@@ -277,6 +277,49 @@ field (note fields carry `data-note-id`/`data-field`).
   wiring against a schema-shaped fixture and a mock Cognito whose
   SRP verifier checks the client claim server-side.
 
+## Collaboration frontend (board #794, lane J)
+
+`public/js/collab.js` + `public/css/collab.css`, mounted from
+`index.html` (`#collab` in the rail, `#presence-layer` in the
+canvas, `#collab-activity` in the space bar); app.js/gardens.js
+untouched. It discovers the current space from the spaces rail
+(button order = `listSpaces` order, name-verified — never
+guesses), applies pulled ops through public storage
+`applyRemote`, and re-renders by re-selecting the current
+space. Backend contract it stubs against (lane board #793,
+parallel build; rebase/rename here if that lane lands
+different names): authenticated AppSync `spaceMembers`
+(`{me, members}` of `{userId, role owner|editor|viewer,
+displayName, color}`), `createSpaceInvite(spaceId, email,
+role editor|viewer)` returning the single-use token once,
+`listSpaceInvites` / `revokeSpaceInvite`,
+`acceptSpaceInvite(token)` (server binds the invited email;
+sign-in required), `setSpaceMemberRole` /
+`removeSpaceMember` (owner-only), and
+`heartbeatPresence(spaceId, x, y, selectedNoteId)` returning
+`{presence: [{userId, displayName, color, x, y,
+selectedNoteId, updatedAt}]}`. Live apply polls the existing
+`opsSince` cursor every 3s while a shared space is open
+(subscription `onOp` is an optimization only; cursor pull is
+correctness), flashes the touched note and shows an activity
+line with display name only (escaped via textContent; member
+projection whitelists fields and refuses email/URL display
+names). Presence heartbeat is throttled to at most 1 per 2s,
+only while a space is open in a visible tab; presence fades
+after 10s and expires at the 30s TTL, never entering the op
+log. Viewer mode hides/disables add-note, space rename, note
+title/body, Branch/Delete and drag, and capture-blocks those
+events — UI honesty only, backend `appendOps` role refusal
+is the enforcement. Invite links are `?invite=<token>` for
+the owner to share manually (no email service); accepting
+materialises the space locally and reloads. Offline:
+presence/live-poll pause with backoff, edits queue in the
+outbox and converge on reconnect. Without backend config, or
+while the deployed schema lacks the collab operations, a
+clearly labelled local stub runs instead (members/invites in
+localStorage, links work only on that device, nothing leaves
+it); `window.TrellisCollabTransport` overrides both.
+
 ## Tests
 
 ```sh
@@ -926,3 +969,15 @@ content edits ship as a PR here, then the publish step re-runs.
   live re-verify still owed (publish, signed-out
   browse/search/open, report, admin hide/restore, guest
   private-op 401, public-response privacy).
+- 2026-12-28 (board #794, lane J collab frontend): invite/
+  member management UI, presence cursors/selection, live
+  remote-op apply with attribution, viewer read-only mode —
+  contract above. Built against the #793 backend contract
+  with a labelled local stub until that lane merges and the
+  owner redeploys; two-signed-in-browser demo (invite,
+  simultaneous edit/move, presence, viewer cannot edit,
+  offline editor reconnects and converges) is owner playtest
+  after redeploy. `tests/collab.test.cjs` pins presence/
+  activity/viewer logic, stub invite lifecycle, live
+  transport shapes and a fake-DOM mount smoke. Tier B
+  (auth-adjacent). No AWS deploy.
