@@ -414,4 +414,26 @@ check('non-string rootId is refused whole, never throws (board #735)', () => {
   }
 });
 
+check('legacy colon link ids still plant, duplicates refused (board #774)', () => {
+  const snap = sampleSnapshot();
+  const legacyLinks = {};
+  for (const link of Object.values(snap.links)) {
+    const id = Model.legacyLinkId(link.kind, link.fromId, link.toId);
+    legacyLinks[id] = Object.assign({}, link, { id });
+  }
+  const legacy = Object.assign({}, snap, { links: legacyLinks });
+  assert.deepEqual(Gardens.validateSnapshot(legacy), []);
+  const planted = Gardens.plantCopy(legacy, { idFactory: counterIds() });
+  assert.equal(planted.ok, true, JSON.stringify(planted.problems));
+  assert.deepEqual(Model.validateSpace(planted.space), []);
+  // The same edge named in both forms is a duplicate, not two links.
+  const both = sampleSnapshot();
+  const first = Object.values(both.links)[0];
+  const legacyId = Model.legacyLinkId(first.kind, first.fromId, first.toId);
+  both.links[legacyId] = Object.assign({}, first, { id: legacyId });
+  assert.ok(
+    Gardens.validateSnapshot(both).some((p) => /duplicate/.test(p)),
+    JSON.stringify(Gardens.validateSnapshot(both)));
+});
+
 console.log(`garden-import.test.cjs: ${checks} checks passed`);

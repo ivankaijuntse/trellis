@@ -293,7 +293,9 @@
       if (l.kind === 'opposition' && fromId > toId) {
         fromId = l.toId; toId = l.fromId;
       }
-      var linkId = l.kind + ':' + fromId + ':' + toId;
+      // JSON-tuple canonical id (board #774): colon-joining
+      // collides for colon note ids (a:b->c vs a->b:c).
+      var linkId = JSON.stringify([l.kind, fromId, toId]);
       links[linkId] = {
         id: linkId, kind: l.kind, fromId: fromId, toId: toId,
         tieNote: l.tieNote || '',
@@ -339,7 +341,9 @@
       if (e.kind === 'opposition' && fromId > toId) {
         fromId = e.toId; toId = e.fromId;
       }
-      var linkId = e.kind + ':' + fromId + ':' + toId;
+      // JSON-tuple canonical id (board #774): colon-joining
+      // collides for colon note ids (a:b->c vs a->b:c).
+      var linkId = JSON.stringify([e.kind, fromId, toId]);
       links[linkId] = {
         id: linkId, kind: e.kind, fromId: fromId, toId: toId,
         tieNote: e.tieNote || '',
@@ -1416,7 +1420,9 @@
           if (e.kind === 'opposition' && fromId > toId) {
             var swap = fromId; fromId = toId; toId = swap;
           }
-          var linkId = e.kind + ':' + fromId + ':' + toId;
+          // JSON-tuple canonical id (board #774): colon-joining
+          // collides for colon note ids (a:b->c vs a->b:c).
+          var linkId = JSON.stringify([e.kind, fromId, toId]);
           space.links[linkId] = {
             id: linkId, kind: e.kind,
             fromId: fromId, toId: toId,

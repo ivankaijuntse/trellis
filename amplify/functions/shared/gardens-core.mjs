@@ -83,7 +83,8 @@ export const MAX_POSTINGS_PER_TOKEN = 200;
 export const MAX_SEARCH_RESULTS = 50;
 export const MAX_BROWSE_RESULTS = 50;
 export const MAX_QUERY_TOKENS = 8;
-// Derived edge ids (kind:fromId:toId) are the PublicEdge sort
+// Derived edge ids (JSON tuple [kind, fromId, toId], board
+// #751) are the PublicEdge sort
 // key; DynamoDB caps sort keys at 1024 UTF-8 bytes, and two
 // 200-char multibyte note ids can exceed that, so the bound is
 // validated in sanitizeSnapshot, before any publish writes.
