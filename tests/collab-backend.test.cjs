@@ -231,7 +231,7 @@ async function main() {
   let tokenCounter = 0;
   function makeService(store) {
     const spaces = new Map([
-      ['space-1', { id: 'space-1', owner: OWNER.userId, createdAt: '2026-12-20T00:00:00Z' }],
+      ['space-1', { id: 'space-1', owner: OWNER.userId, name: 'Fern Hollow', theme: 'dark', createdAt: '2026-12-20T00:00:00Z' }],
     ]);
     return core.createCollabService({
       store,
@@ -349,6 +349,19 @@ async function main() {
     });
     assert.strictEqual(member.role, 'editor');
     assert.strictEqual(member.displayName, 'New Person');
+    // Board #823: accept carries the Space row's name/theme to
+    // the new member (only on redeem; wrong-email/unverified
+    // attempts above got no result at all), so the local shell
+    // is not stuck as 'Shared garden'.
+    assert.strictEqual(member.spaceName, 'Fern Hollow');
+    assert.strictEqual(member.spaceTheme, 'dark');
+    // Blank/malformed row metadata -> null (client fallback),
+    // never a GraphQL string-field failure after redeem.
+    const bare = core.acceptedInviteProjection(
+      { spaceId: 'space-1', userId: 'u', role: 'viewer' },
+      { name: '  ', theme: 42 });
+    assert.strictEqual(bare.spaceName, null);
+    assert.strictEqual(bare.spaceTheme, null);
     assert.strictEqual(store._invites.size, 0, 'invite consumed');
     // Single-use: replaying the same token is indistinguishable
     // from a bogus one.
@@ -1176,6 +1189,12 @@ async function main() {
     // collab block (guest rules exist only for gardens).
     const collabBlock = data.slice(data.indexOf('// ---- P3 collab'));
     assert.ok(!collabBlock.includes('allow.guest()'), 'no guest collab access');
+    // Board #823: accept returns AcceptedSpaceInvite (member +
+    // spaceName/spaceTheme), authenticated-only like the rest.
+    assert.ok(data.includes('AcceptedSpaceInvite: a.customType({'));
+    assert.ok(data.includes('spaceName: a.string()'));
+    assert.ok(data.includes('spaceTheme: a.string()'));
+    assert.ok(data.includes(".returns(a.ref('AcceptedSpaceInvite'))"));
     // Invite/presence tables are internal with TTL, no GraphQL models.
     assert.ok(backend.includes("gardenTable('SpaceInvite', 'tokenHash'"));
     assert.ok(backend.includes("gardenTable('SpacePresence', 'spaceId', 'userId'"));

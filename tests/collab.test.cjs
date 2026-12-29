@@ -221,7 +221,10 @@ async function main() {
       /invited email/);
     const accepted = await stub.acceptInvite(
       invite.token, { email: 'ada@example.com' });
-    assert.deepStrictEqual(accepted, { spaceId: 'space-1', role: 'viewer' });
+    assert.deepStrictEqual(accepted, {
+      spaceId: 'space-1', role: 'viewer',
+      spaceName: null, spaceTheme: null,
+    }, 'stub accept: no server metadata, fallback shape');
     await assert.rejects(
       stub.acceptInvite(invite.token, { email: 'ada@example.com' }),
       /invalid, used, or expired/, 'single-use');
@@ -262,7 +265,8 @@ async function main() {
       } else if (body.query.includes('acceptSpaceInvite')) {
         data = { acceptSpaceInvite: {
           spaceId: 's1', userId: 'u1', role: 'viewer',
-          displayName: null, color: null, joinedAt: 't' } };
+          displayName: null, color: null, joinedAt: 't',
+          spaceName: 'Fern Hollow', spaceTheme: 'dark' } };
       } else if (body.query.includes('heartbeatPresence')) {
         data = {
           heartbeatPresence: {
@@ -320,9 +324,13 @@ async function main() {
     assert.ok(calls[2].body.query.includes('updateSpaceMember'));
     const accepted = await live.acceptInvite('tok');
     assert.deepStrictEqual(
-      [accepted.spaceId, accepted.role], ['s1', 'viewer']);
-    assert.ok(!calls[3].body.query.includes('spaceName'),
-      'accept returns SpaceMemberInfo, no spaceName field');
+      [accepted.spaceId, accepted.role, accepted.spaceName,
+        accepted.spaceTheme],
+      ['s1', 'viewer', 'Fern Hollow', 'dark'],
+      'accept result carries server space name/theme (board #823)');
+    assert.ok(calls[3].body.query.includes('spaceName') &&
+      calls[3].body.query.includes('spaceTheme'),
+      'accept query requests spaceName/spaceTheme');
     const page = await live.opsSince('s1', 1, 200);
     assert.strictEqual(page.ops[0].actorId, 'u2',
       'AWSJSON-string ops parsed back');
@@ -559,9 +567,10 @@ async function main() {
       notes.appendChild(card);
 
       let tick = null;
+      const putSpaces = [];
       const win = {
         document: doc,
-        location: { search: '', origin: 'https://x.test', pathname: '/' },
+        location: { search: overrides.search || '', origin: 'https://x.test', pathname: '/' },
         navigator: {},
         localStorage: fakeStorage(),
         setInterval: (fn) => { tick = fn; return 1; },
@@ -573,6 +582,10 @@ async function main() {
               [{ id: 's1', name: 'One', noteCount: 1 }]),
             getCursor: () => Promise.resolve(0),
             getSpace: () => Promise.resolve(null),
+            putSpace: (space) => {
+              putSpaces.push(space);
+              return Promise.resolve(space);
+            },
           }),
         },
         TrellisModel: { createSpace: (o) => o },
@@ -606,6 +619,8 @@ async function main() {
         }])),
         opsSince: () => Promise.resolve(
           { ops: [], headSeq: 0, hasMore: false }),
+        acceptInvite: overrides.acceptInvite ||
+          (() => Promise.reject(new Error('no accept stub'))),
       };
       // collab.js mount reads window globals via ownerDocument
       // defaultView; Node has no window, so pass transport and
@@ -617,7 +632,7 @@ async function main() {
       return {
         doc, byId, addNote, spaceName, title, branch, drag, card,
         collabRoot, tick: () => tick && tick(), docListeners,
-        mounted,
+        mounted, putSpaces,
       };
     }
 
@@ -824,6 +839,28 @@ async function main() {
         .find((n) => n.type === 'email').value,
       'half-typed@example.com',
       'unchanged revalidation preserves invite input');
+
+    // Accept panel materialises the shell with the server
+    // name/theme from the accept result (board #823), and
+    // falls back to 'Shared garden' only when truly absent.
+    for (const [result, expected] of [
+      [{ spaceId: 's-shared', role: 'editor',
+        spaceName: 'Fern Hollow', spaceTheme: 'dark' },
+       { id: 's-shared', name: 'Fern Hollow', theme: 'dark' }],
+      [{ spaceId: 's-shared', role: 'viewer',
+        spaceName: null, spaceTheme: null },
+       { id: 's-shared', name: 'Shared garden', theme: null }],
+    ]) {
+      const accepting = await bootMount('viewer', {
+        search: '?invite=tok-accept',
+        acceptInvite: () => Promise.resolve(result),
+      });
+      accepting.collabRoot.querySelectorAll('button')
+        .find((n) => n.textContent === 'Accept invite').click();
+      await flush();
+      assert.deepStrictEqual(accepting.putSpaces, [expected],
+        'accepted shell uses returned metadata / fallback');
+    }
 
     // Backslash/quote-bearing presence note id matches by
     // dataset scan instead of throwing in querySelector.

@@ -1192,3 +1192,24 @@ content edits ship as a PR here, then the publish step re-runs.
   + remote body: draft preserved, blur commits it). No AWS
   deploy; Tier B re-review #798 + fresh Codex review owed on
   the new head.
+- 2026-12-29 (board #823, Codex P2 on PR #21 head c4fbbe2):
+  accepted space keeps its server name/theme.
+  `acceptSpaceInvite` now returns a dedicated
+  `AcceptedSpaceInvite` type (member fields plus
+  `spaceName`/`spaceTheme` from the Space row, blank/malformed
+  values as null) instead of plain `SpaceMemberInfo`; the
+  metadata is disclosed only on redeeming the email-bound
+  single-use invite (owner redeeming their own invite
+  included), never to non-members, and `listSpaces` stays
+  owner-only. The initial name/theme live only in the Space
+  row (no `space.rename` op need exist), so op polling could
+  not recover them and the invitee shell was permanently
+  'Shared garden'. Frontend accept query requests both fields
+  and `acceptPanel` materialises the shell with the real
+  name/theme (Model validates theme), falling back to
+  'Shared garden' only when absent; the demo stub returns
+  nulls in the same shape. Tests pin backend return + null
+  sanitisation + schema type, live query fields, stub shape,
+  and accept-panel materialisation for both real metadata and
+  the fallback. No AWS deploy; Tier B re-review #798 + fresh
+  Codex review owed on the new head.

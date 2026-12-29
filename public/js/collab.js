@@ -438,8 +438,12 @@
         var state = spaceState(data, invite.spaceId);
         state.joinedRole = invite.role;
         save(data);
+        // Stub has no server Space row: name/theme are null and
+        // the accept panel's 'Shared garden' fallback applies,
+        // same shape as the live AcceptedSpaceInvite result.
         return Promise.resolve({
           spaceId: invite.spaceId, role: invite.role,
+          spaceName: null, spaceTheme: null,
         });
       },
       setRole: function (spaceId, userId, role) {
@@ -488,8 +492,13 @@
     revokeInvite: 'mutation RevokeSpaceInvite($spaceId: ID!, ' +
       '$inviteId: ID!) { revokeSpaceInvite(spaceId: $spaceId, ' +
       'inviteId: $inviteId) { inviteId revoked } }',
+    // AcceptedSpaceInvite also carries spaceName/spaceTheme
+    // (board #823): the server Space row's initial metadata,
+    // disclosed to the new member on redeem so the local
+    // shell is not stuck as 'Shared garden'.
     acceptInvite: 'mutation AcceptSpaceInvite($token: String!) ' +
-      '{ acceptSpaceInvite(token: $token) { ' + MEMBER_FIELDS + ' } }',
+      '{ acceptSpaceInvite(token: $token) { ' + MEMBER_FIELDS +
+      ' spaceName spaceTheme } }',
     setRole: 'mutation UpdateSpaceMember($spaceId: ID!, ' +
       '$userId: String!, $role: String) { updateSpaceMember' +
       '(spaceId: $spaceId, userId: $userId, role: $role) ' +
@@ -1182,7 +1191,11 @@
               if (!Model) return null;
               return s.putSpace(Model.createSpace({
                 id: result.spaceId,
+                // Real server name/theme from the accept result
+                // (board #823); fallback only when truly absent.
+                // Model.createSpace validates theme.
                 name: result.spaceName || 'Shared garden',
+                theme: result.spaceTheme || null,
               }));
             });
           }).then(function () {
