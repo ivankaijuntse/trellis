@@ -91,6 +91,15 @@
   // A restored unsaved draft is committed on blur (see
   // restoreFocusedNoteField), since native change does not
   // fire for a programmatic value set before focus.
+  // Only a genuinely dirty draft (value differs from what
+  // renderNote rendered into the field) may overwrite the
+  // re-rendered value: an unchanged focused field must let a
+  // remote edit that landed in the re-render stand, instead of
+  // restoring the stale value over it and queueing it as a new
+  // edit on blur (board #822). Baselines live in a WeakMap so
+  // note text is not duplicated into DOM attributes.
+  var fieldBaselines = new WeakMap();
+
   function captureFocusedNoteField() {
     var active = document.activeElement;
     if (!active || !els.notes.contains(active)) return null;
@@ -102,6 +111,8 @@
       noteId: active.dataset.noteId,
       field: active.dataset.field,
       value: active.value,
+      dirty: !fieldBaselines.has(active) ||
+        active.value !== fieldBaselines.get(active),
       selectionStart: active.selectionStart,
       selectionEnd: active.selectionEnd,
     };
@@ -115,8 +126,11 @@
       if (node.dataset && node.dataset.noteId === draft.noteId &&
           node.dataset.field === draft.field) {
         var rendered = node.value;
-        node.value = draft.value;
-        if (draft.value !== rendered) {
+        // Unchanged focused field: keep the rendered (possibly
+        // remote-edited) value and restore only focus/selection
+        // below; no blur commit is armed, so blur queues nothing.
+        if (draft.dirty) node.value = draft.value;
+        if (draft.dirty && draft.value !== rendered) {
           // The draft was restored programmatically, before
           // focus, so native change will not fire on blur if
           // the user types nothing further — the restored
@@ -220,6 +234,7 @@
     title.dataset.noteId = note.id;
     title.dataset.field = 'title';
     title.value = note.title;
+    fieldBaselines.set(title, note.title);
     title.placeholder = 'Title';
     title.setAttribute('aria-label', 'Note title');
     title.addEventListener('change', function () {
@@ -231,6 +246,7 @@
     body.dataset.noteId = note.id;
     body.dataset.field = 'body';
     body.value = note.body;
+    fieldBaselines.set(body, note.body);
     body.placeholder = 'Write…';
     body.setAttribute('aria-label', 'Note body');
     body.addEventListener('change', function () {

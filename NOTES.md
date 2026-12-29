@@ -1173,3 +1173,22 @@ content edits ship as a PR here, then the publish step re-runs.
   condition-false, no blanket cancel-as-not-found). Code only,
   no AWS deploy; PR #22 re-review (#817) + fresh @codex review
   owed before merge.
+- 2026-12-29 (board #822, Codex P1 on PR #21 head 7de574b):
+  focused-field restore in `public/js/app.js` now distinguishes
+  a genuinely dirty draft from an unchanged focused value.
+  `renderNote` records each title/body field's rendered value
+  in a `fieldBaselines` WeakMap (note text is not duplicated
+  into DOM attributes); `captureFocusedNoteField` marks the
+  draft dirty only when the value differs from that baseline
+  (unknown baseline stays dirty, the old preserve behaviour).
+  `restoreFocusedNoteField` overwrites the re-rendered value
+  and arms the blur commit only for a dirty draft, so a remote
+  edit landing via collab `rerenderCurrentSpace` stands when
+  the local user typed nothing and blur queues no revert edit;
+  a dirty draft still survives the re-render and commits on
+  blur. Focus/selection restore is unchanged for both cases.
+  `tests/app.test.cjs` pins both (unchanged focused body +
+  remote body: remote stands, blur queues nothing; dirty draft
+  + remote body: draft preserved, blur commits it). No AWS
+  deploy; Tier B re-review #798 + fresh Codex review owed on
+  the new head.
