@@ -151,6 +151,31 @@ export function memberProjection(row) {
   };
 }
 
+/*
+ * acceptSpaceInvite result (board #823): the new member plus
+ * the space's server-side name/theme. This is the one
+ * membership-authorized disclosure of that metadata to an
+ * invitee: it is returned only after the email-bound,
+ * single-use invite has been redeemed (or to the owner
+ * redeeming their own invite), never to a non-member, and
+ * listSpaces stays owner-only. The initial name/theme live
+ * only in the Space row — no space.rename op need exist — so
+ * polling the op log cannot recover them; without this the
+ * invitee materialises a permanent 'Shared garden' shell.
+ * Blank/non-string row values become null so the client
+ * fallback applies and a malformed row cannot fail the
+ * GraphQL string fields after the invite is spent.
+ */
+export function acceptedInviteProjection(memberRow, space) {
+  const meta = (value) =>
+    typeof value === 'string' && value.trim() ? value : null;
+  return {
+    ...memberProjection(memberRow),
+    spaceName: meta(space && space.name),
+    spaceTheme: meta(space && space.theme),
+  };
+}
+
 export function inviteProjection(row) {
   // Never the token or its hash: list/revoke responses must not
   // become a second copy of the bearer credential.
@@ -434,14 +459,14 @@ export function createCollabService({ store, getSpace, now, randomToken, randomI
         expiresAtEpoch: Math.floor(clock() / 1000) + INVITE_TTL_MS / 1000,
       });
       const ownerRow = await store.getMember(invite.spaceId, caller.userId);
-      return memberProjection({
+      return acceptedInviteProjection({
         spaceId: invite.spaceId,
         userId: caller.userId,
         role: 'owner',
         displayName: displayName ?? (ownerRow && ownerRow.displayName) ?? null,
         color: color ?? (ownerRow && ownerRow.color) ?? null,
         joinedAt: (ownerRow && ownerRow.joinedAt) ?? space.createdAt ?? null,
-      });
+      }, space);
     }
     // The member Put is conditioned on the member row still
     // being in the state just read (memberExpectation), so a
@@ -540,7 +565,7 @@ export function createCollabService({ store, getSpace, now, randomToken, randomI
             Math.floor(attemptMs / 1000) + INVITE_TTL_MS / 1000,
         },
       });
-      if (accepted) return memberProjection(member);
+      if (accepted) return acceptedInviteProjection(member, space);
       // Cancelled: either the invite was spent/revoked/rotated/
       // expired concurrently (terminal, indistinguishable — the
       // canonical re-check at the top of the next attempt

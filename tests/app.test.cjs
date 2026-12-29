@@ -26,7 +26,12 @@
  *  8. backend text limits (title/space name 1000, body 100000)
  *     are enforced before an op is queued, so an oversized
  *     paste cannot poison the outbox and a later valid edit
- *     still queues (board #706).
+ *     still queues (board #706);
+ *  9. a re-render landing a remote edit must not restore an
+ *     unchanged focused field's stale value over it (blur
+ *     would queue the revert), while a genuinely dirty draft
+ *     still survives the re-render and commits on blur
+ *     (board #822).
  */
 const assert = require('node:assert');
 const fs = require('node:fs');
@@ -372,6 +377,82 @@ async function main() {
       await flush();
       assert.strictEqual(app.ops.length, 2, 'no double commit on blur');
       assert.strictEqual(app.ops[1].payload.body, 'uncommitted draft, continued');
+    }
+  );
+
+  await check(
+    'app: remote edit stands over unchanged focused field, blur queues nothing',
+    async () => {
+      const app = await boot();
+      const title = app.field('n1', 'title');
+      title.value = 'Alpha edited';
+      title.fire('change');
+      // Focus the body but type nothing: its value still equals
+      // what was rendered into it.
+      const body = app.field('n1', 'body');
+      assert.strictEqual(body.value, 'first body');
+      body.focus();
+      body.selectionStart = 2;
+      body.selectionEnd = 2;
+
+      // The re-render carries a collaborator's body edit.
+      const saved = structuredClone(app.spaces.s1);
+      saved.notes.n1.title = 'Alpha edited';
+      saved.notes.n1.body = 'remote body';
+      app.resolveEdit({ applied: true, space: saved });
+      await flush();
+
+      const newBody = app.field('n1', 'body');
+      assert.notStrictEqual(newBody, body, 'cards re-rendered');
+      assert.strictEqual(
+        newBody.value,
+        'remote body',
+        'unchanged focused value must not overwrite the remote edit'
+      );
+      assert.strictEqual(app.document.activeElement, newBody);
+      assert.strictEqual(newBody.selectionStart, 2);
+
+      newBody.fire('blur');
+      await flush();
+      assert.strictEqual(
+        app.ops.length,
+        1,
+        'blur of an unchanged field queues no revert edit'
+      );
+    }
+  );
+
+  await check(
+    'app: dirty draft survives remote-edit re-render and commits on blur',
+    async () => {
+      const app = await boot();
+      const title = app.field('n1', 'title');
+      title.value = 'Alpha edited';
+      title.fire('change');
+      const body = app.field('n1', 'body');
+      body.value = 'my uncommitted draft';
+      body.focus();
+
+      const saved = structuredClone(app.spaces.s1);
+      saved.notes.n1.title = 'Alpha edited';
+      saved.notes.n1.body = 'remote body';
+      app.resolveEdit({ applied: true, space: saved });
+      await flush();
+
+      const newBody = app.field('n1', 'body');
+      assert.strictEqual(
+        newBody.value,
+        'my uncommitted draft',
+        'genuinely dirty draft is preserved over the remote value'
+      );
+      assert.strictEqual(app.document.activeElement, newBody);
+      assert.strictEqual(app.ops.length, 1, 'restore alone saves nothing');
+
+      newBody.fire('blur');
+      await flush();
+      assert.strictEqual(app.ops.length, 2);
+      assert.strictEqual(app.ops[1].type, 'note.setBody');
+      assert.strictEqual(app.ops[1].payload.body, 'my uncommitted draft');
     }
   );
 

@@ -289,6 +289,24 @@ const schema = a
       joinedAt: a.string(),
     }),
 
+    // acceptSpaceInvite result (board #823): member fields plus
+    // the space's server-side name/theme, disclosed only to the
+    // caller who just became a member by redeeming the invite.
+    // The initial name/theme live only in the Space row (no
+    // space.rename op need exist) and listSpaces is owner-only,
+    // so without this the invitee's local shell is permanently
+    // 'Shared garden'. Null when the row carries neither.
+    AcceptedSpaceInvite: a.customType({
+      spaceId: a.id().required(),
+      userId: a.string().required(),
+      role: a.string().required(),
+      displayName: a.string(),
+      color: a.string(),
+      joinedAt: a.string(),
+      spaceName: a.string(),
+      spaceTheme: a.string(),
+    }),
+
     SpaceInviteInfo: a.customType({
       inviteId: a.id().required(),
       spaceId: a.id().required(),
@@ -386,7 +404,7 @@ const schema = a
         displayName: a.string(),
         color: a.string(),
       })
-      .returns(a.ref('SpaceMemberInfo'))
+      .returns(a.ref('AcceptedSpaceInvite'))
       .handler(a.handler.function(collab))
       .authorization((allow) => [allow.authenticated()]),
 

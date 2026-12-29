@@ -277,6 +277,55 @@ field (note fields carry `data-note-id`/`data-field`).
   wiring against a schema-shaped fixture and a mock Cognito whose
   SRP verifier checks the client claim server-side.
 
+## Collaboration frontend (board #794, lane J)
+
+`public/js/collab.js` + `public/css/collab.css`, mounted from
+`index.html` (`#collab` in the rail, `#presence-layer` in the
+canvas, `#collab-activity` in the space bar); app.js/gardens.js
+untouched. It discovers the current space from the spaces rail
+(button order = `listSpaces` order, name-verified — never
+guesses), applies pulled ops through public storage
+`applyRemote`, and re-renders by re-selecting the current
+space. Backend contract (lane board #793, merged PR #20 at
+main 951437f; frontend aligned board #815/#816): authenticated
+AppSync `listSpaceMembers(spaceId)` returning a bare
+`[SpaceMemberInfo]` array (owner first; `{spaceId, userId,
+role owner|editor|viewer, displayName, color, joinedAt}` —
+no `me`, the client picks its row by Cognito sub from the ID
+token, UI identity only), `createSpaceInvite(spaceId, email,
+role editor|viewer)` returning the single-use token once,
+`listSpaceInvites` / `revokeSpaceInvite(spaceId, inviteId)`,
+`acceptSpaceInvite(token)` returning `SpaceMemberInfo`
+(server binds the invited email; sign-in required; no
+spaceName — accepted spaces materialise as "Shared garden"
+until sync renames), `updateSpaceMember(spaceId, userId:
+String!, role)` / `removeSpaceMember(spaceId, userId:
+String!)` (owner-only role/remove), and
+`heartbeatPresence(spaceId, cursorX, cursorY,
+selectedNoteId)` returning `{throttled, presence:
+[{spaceId, userId, displayName, color, cursorX, cursorY,
+selectedNoteId, heartbeatAt}]}`. Live apply polls the existing
+`opsSince` cursor every 3s while a shared space is open
+(subscription `onOp` is an optimization only; cursor pull is
+correctness), flashes the touched note and shows an activity
+line with display name only (escaped via textContent; member
+projection whitelists fields and refuses email/URL display
+names). Presence heartbeat is throttled to at most 1 per 2s,
+only while a space is open in a visible tab; presence fades
+after 10s and expires at the 30s TTL, never entering the op
+log. Viewer mode hides/disables add-note, space rename, note
+title/body, Branch/Delete and drag, and capture-blocks those
+events — UI honesty only, backend `appendOps` role refusal
+is the enforcement. Invite links are `?invite=<token>` for
+the owner to share manually (no email service); accepting
+materialises the space locally and reloads. Offline:
+presence/live-poll pause with backoff, edits queue in the
+outbox and converge on reconnect. Without backend config, or
+while the deployed schema lacks the collab operations, a
+clearly labelled local stub runs instead (members/invites in
+localStorage, links work only on that device, nothing leaves
+it); `window.TrellisCollabTransport` overrides both.
+
 ## Tests
 
 ```sh
@@ -926,6 +975,18 @@ content edits ship as a PR here, then the publish step re-runs.
   live re-verify still owed (publish, signed-out
   browse/search/open, report, admin hide/restore, guest
   private-op 401, public-response privacy).
+- 2026-12-28 (board #794, lane J collab frontend): invite/
+  member management UI, presence cursors/selection, live
+  remote-op apply with attribution, viewer read-only mode —
+  contract above. Built against the #793 backend contract
+  with a labelled local stub until that lane merges and the
+  owner redeploys; two-signed-in-browser demo (invite,
+  simultaneous edit/move, presence, viewer cannot edit,
+  offline editor reconnects and converges) is owner playtest
+  after redeploy. `tests/collab.test.cjs` pins presence/
+  activity/viewer logic, stub invite lifecycle, live
+  transport shapes and a fake-DOM mount smoke. Tier B
+  (auth-adjacent). No AWS deploy.
 - 2026-12-28 (board #795): collab convergence contracts pinned by
   `tests/collab-convergence.test.cjs` — multi-actor simulation over
   the real Storage + Sync client stack against the mock transport's
@@ -1020,6 +1081,60 @@ content edits ship as a PR here, then the publish step re-runs.
   put and vs accept) plus handler condition/tombstone pins.
   Code only, no AWS deploy; PR #20 re-review + fresh Codex
   review owed on #797.
+- 2026-12-28 (board #815/#816): collab frontend rebased onto
+  main 951437f (PR #20 collab backend merged) by merging main
+  into the PR #21 branch (no force-push) and aligning every
+  frontend operation name/shape to the merged backend:
+  `listSpaceMembers` bare array with `me` derived from the
+  ID-token sub, `updateSpaceMember` (userId String!),
+  `acceptSpaceInvite` returning SpaceMemberInfo (no
+  spaceName), heartbeat `cursorX/cursorY/selectedNoteId`
+  returning `{throttled, presence[].heartbeatAt}`.
+  Viewer read-only guard, invite-accept sign-in, escaped
+  display names and presence throttle/expiry unchanged.
+  `tests/collab.test.cjs` pins the merged shapes. Tier B
+  review #798 resumes on the new head. No AWS deploy.
+- 2026-12-28 (board #818): collab frontend Codex P1 fixes on
+  PR #21 — the generated single-use invite link (token returned
+  once, listed invites omit it, no email sent) is kept in mount
+  state and re-rendered across refreshInvites/renderView until
+  a space switch or the next invite, instead of being wiped by
+  the post-create refresh; membership load retries with capped
+  backoff (3s doubling to 30s) while `me` is null, so signing
+  in via the Sync panel, or a space's first sync, picks up
+  members/presence/polling without a space switch or reload;
+  presence/flash note lookup scans `dataset.noteId`
+  (`findNoteField`) instead of interpolating untrusted
+  selectedNoteId/noteId into a querySelector string
+  (backslash/quote ids threw SyntaxError). Viewer guard,
+  invite-accept sign-in, escaped names and presence
+  throttle/expiry unchanged. `tests/collab.test.cjs` pins all
+  three. No AWS deploy; Tier B re-review #798 + fresh Codex
+  review owed on the new head.
+- 2026-12-28 (board #820): collab frontend Codex P2 fixes on
+  PR #21 — `renderPresence` cleanup now removes every
+  `.collab-selection-tag` in the notes container before
+  repainting (two collaborators selecting the same note stack
+  two tags on one card; removing only the first leaked a stale
+  tag per repaint, unbounded DOM with labels outliving their
+  owners); known membership is revalidated every 15s
+  (`MEMBERS_REVALIDATE_MS`, same throttled schedule as the
+  me-less retry, backoff on failure, paused while the tab is
+  hidden, in-flight calls coalesced so ticks never stack
+  overlapping members() calls) so an owner role
+  change reaches an open client without a space switch —
+  promoted viewer unlocks, demoted editor goes read-only.
+  Unchanged revalidation does not re-render (half-typed invite
+  email/focus survive); signed-out/forbidden on revalidation
+  clears the cached `me`/role and retries, transient failures
+  keep the known role and panel. Viewer guard, invite-link
+  persistence, sign-in retry, presence throttle/expiry
+  unchanged. `tests/collab.test.cjs` pins both (two selectors
+  on one note repainted repeatedly leave exactly the current
+  tags, then none after leave; viewer->editor->viewer picked
+  up on tick, throttled between intervals; unchanged
+  revalidation preserves invite input). No AWS deploy; Tier B
+  re-review #798 + fresh Codex review owed on the new head.
 - 2026-12-28 (board #814, Codex P2 on PR #20 head 149563e):
   member cap is atomic. A per-space counter row in the
   SpaceMember table (sentinel userId `__member_count__`, never
@@ -1058,3 +1173,43 @@ content edits ship as a PR here, then the publish step re-runs.
   condition-false, no blanket cancel-as-not-found). Code only,
   no AWS deploy; PR #22 re-review (#817) + fresh @codex review
   owed before merge.
+- 2026-12-29 (board #822, Codex P1 on PR #21 head 7de574b):
+  focused-field restore in `public/js/app.js` now distinguishes
+  a genuinely dirty draft from an unchanged focused value.
+  `renderNote` records each title/body field's rendered value
+  in a `fieldBaselines` WeakMap (note text is not duplicated
+  into DOM attributes); `captureFocusedNoteField` marks the
+  draft dirty only when the value differs from that baseline
+  (unknown baseline stays dirty, the old preserve behaviour).
+  `restoreFocusedNoteField` overwrites the re-rendered value
+  and arms the blur commit only for a dirty draft, so a remote
+  edit landing via collab `rerenderCurrentSpace` stands when
+  the local user typed nothing and blur queues no revert edit;
+  a dirty draft still survives the re-render and commits on
+  blur. Focus/selection restore is unchanged for both cases.
+  `tests/app.test.cjs` pins both (unchanged focused body +
+  remote body: remote stands, blur queues nothing; dirty draft
+  + remote body: draft preserved, blur commits it). No AWS
+  deploy; Tier B re-review #798 + fresh Codex review owed on
+  the new head.
+- 2026-12-29 (board #823, Codex P2 on PR #21 head c4fbbe2):
+  accepted space keeps its server name/theme.
+  `acceptSpaceInvite` now returns a dedicated
+  `AcceptedSpaceInvite` type (member fields plus
+  `spaceName`/`spaceTheme` from the Space row, blank/malformed
+  values as null) instead of plain `SpaceMemberInfo`; the
+  metadata is disclosed only on redeeming the email-bound
+  single-use invite (owner redeeming their own invite
+  included), never to non-members, and `listSpaces` stays
+  owner-only. The initial name/theme live only in the Space
+  row (no `space.rename` op need exist), so op polling could
+  not recover them and the invitee shell was permanently
+  'Shared garden'. Frontend accept query requests both fields
+  and `acceptPanel` materialises the shell with the real
+  name/theme (Model validates theme), falling back to
+  'Shared garden' only when absent; the demo stub returns
+  nulls in the same shape. Tests pin backend return + null
+  sanitisation + schema type, live query fields, stub shape,
+  and accept-panel materialisation for both real metadata and
+  the fallback. No AWS deploy; Tier B re-review #798 + fresh
+  Codex review owed on the new head.

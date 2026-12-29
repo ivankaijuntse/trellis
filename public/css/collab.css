@@ -1,0 +1,96 @@
+/* Trellis collaboration frontend (board #794): members, invites,
+   presence cursors/selection, remote-op flash, viewer read-only. */
+#collab { margin-top: 28px; }
+#collab h3 { font-size: 13px; text-transform: uppercase; letter-spacing: 1.2px; }
+.collab-banner {
+  border: 1px dashed #da612c; border-radius: 8px; padding: 8px 10px;
+  font-size: 13px; color: #7a3c14; background: #fff6ec;
+}
+.collab-status { color: #466054; font-size: 14px; min-height: 1.2em; }
+.collab-note { color: #466054; font-size: 14px; }
+.collab-readonly {
+  border: 1px solid #aac5ab; border-radius: 8px; padding: 8px 10px;
+  font-size: 14px; background: #eef4ea;
+}
+.collab-members { list-style: none; margin: 0 0 12px; padding: 0; }
+.collab-member {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 6px 0; border-bottom: 1px solid #143f3218; font-size: 14px;
+}
+.collab-chip {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 24px; height: 24px; border-radius: 50%; flex: none;
+  color: #fff; font: 700 12px system-ui;
+}
+.collab-member-name { flex: 1; min-width: 90px; }
+.collab-presence-dot { font-size: 12px; color: #8a978d; }
+.collab-presence-dot.here { color: #25614d; font-weight: 600; }
+.collab-member select, .collab-invite select {
+  font: inherit; font-size: 13px; padding: 4px;
+  border: 1px solid #aac5ab; border-radius: 8px; background: #fffdf4;
+  color: inherit;
+}
+.collab-btn-small { padding: 4px 10px; font-size: 12px; }
+.collab-invite input, .collab-accept input {
+  display: block; width: 100%; margin: 6px 0; padding: 8px;
+  border: 1px solid #aac5ab; border-radius: 8px; font: inherit;
+  background: #fffdf4; color: inherit;
+}
+.collab-invite button, .collab-accept button { margin: 4px 6px 4px 0; }
+.collab-invite-list { list-style: none; margin: 0; padding: 0; font-size: 14px; }
+.collab-invite-list li {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; padding: 4px 0;
+}
+.collab-accept {
+  border: 1px solid #437c48; border-radius: 10px; padding: 10px 12px;
+  margin-bottom: 14px; background: #eef4ea;
+}
+#collab-activity {
+  flex: none; margin: 0; font-size: 13px; color: #466054;
+  min-height: 1.2em;
+}
+
+/* Presence layer sits over the canvas content, never interactive. */
+#presence-layer {
+  position: absolute; inset: 0; pointer-events: none; z-index: 5;
+}
+.collab-cursor {
+  position: absolute; width: 12px; height: 12px; border-radius: 50% 50% 50% 0;
+  transform: rotate(-45deg); background: var(--collab-color, #437c48);
+  border: 2px solid #fffdf4; box-shadow: 0 1px 4px #143f3240;
+  transition: left 0.4s ease, top 0.4s ease, opacity 0.6s ease;
+}
+.collab-cursor.fading { opacity: 0.35; }
+.collab-cursor-name {
+  position: absolute; left: 12px; top: 10px; transform: rotate(45deg);
+  transform-origin: left top; white-space: nowrap;
+  background: var(--collab-color, #437c48); color: #fff;
+  font: 600 11px system-ui; padding: 2px 7px; border-radius: 10px;
+}
+.note.collab-selected {
+  outline: 2px solid var(--collab-color, #437c48); outline-offset: 2px;
+}
+.collab-selection-tag {
+  position: absolute; top: -10px; right: 8px; z-index: 6;
+  background: var(--collab-color, #437c48); color: #fff;
+  font: 600 11px system-ui; padding: 2px 7px; border-radius: 10px;
+  pointer-events: none;
+}
+@keyframes collab-flash-ring {
+  0% { box-shadow: 0 0 0 0 var(--collab-color, #437c48); }
+  100% { box-shadow: 0 0 0 14px transparent; }
+}
+.note.collab-flash { animation: collab-flash-ring 1.6s ease-out; }
+
+/* Viewer read-only: affordances hidden/disabled by collab.js;
+   these rules keep the remaining surface honest-looking. */
+body.collab-viewer .note .drag { cursor: default; }
+.note .drag.collab-no-drag { pointer-events: none; opacity: 0.6; }
+body.collab-viewer .note input, body.collab-viewer .note textarea {
+  cursor: default;
+}
+@media (prefers-reduced-motion: reduce) {
+  .collab-cursor { transition: none; }
+  .note.collab-flash { animation: none; outline: 2px solid var(--collab-color, #437c48); }
+}
